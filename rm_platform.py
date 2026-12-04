@@ -7,7 +7,6 @@ Linux:   runners run as systemd units (installed with svc.sh) or via run.sh;
 """
 from __future__ import annotations
 
-import base64
 import getpass
 import json
 import os
@@ -188,29 +187,38 @@ class WindowsPlatform(BasePlatform):
         if self.is_admin():
             code, out, err = self.run_ps(script, timeout)
             return code, (out + err).strip()
-        fd, outfile = tempfile.mkstemp(prefix="runnermgr_", suffix=".log")
-        os.close(fd)
-        of = ps_quote(outfile)
-        wrapped = (
-            "$ErrorActionPreference='Continue'; $global:LASTEXITCODE=0; "
-            f"try {{ & {{ {script} }} *>&1 | Out-File -FilePath {of} -Encoding utf8; exit $LASTEXITCODE }} "
-            f"catch {{ ($_ | Out-String) | Out-File -Append -FilePath {of} -Encoding utf8; exit 1 }}"
-        )
-        enc = base64.b64encode(wrapped.encode("utf-16-le")).decode()
-        launcher = (
-            "$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru "
-            f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{enc}'; exit $p.ExitCode"
-        )
-        code, out, err = self.run_ps(launcher, timeout)
+        tmpdir = Path(tempfile.mkdtemp(prefix="runnermgr_"))
+        script_file = tmpdir / "run.ps1"
+        outfile = tmpdir / "out.log"
         try:
-            text = Path(outfile).read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            text = ""
-        finally:
+            of = ps_quote(outfile)
+            wrapped = (
+                "$ErrorActionPreference='Continue'; $global:LASTEXITCODE=0; $ok=$true;\n"
+                "try {\n"
+                f"  & {{ {script} }} *>&1 | Out-File -FilePath {of} -Encoding utf8;\n"
+                "  if (-not $? -and $LASTEXITCODE -eq 0) { $ok = $false }\n"
+                "  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+                "  if (-not $ok) { exit 1 }\n"
+                "  exit 0\n"
+                "} catch {\n"
+                f"  ($_ | Out-String) | Out-File -Append -FilePath {of} -Encoding utf8;\n"
+                "  exit 1\n"
+                "}\n"
+            )
+            script_file.write_text(wrapped, encoding="utf-8-sig")
+            launcher = (
+                "$ErrorActionPreference='Stop'; "
+                "$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru "
+                f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',{ps_quote(script_file)}; "
+                "if (-not $p) { exit 1 }; exit $p.ExitCode"
+            )
+            code, out, err = self.run_ps(launcher, timeout)
             try:
-                os.remove(outfile)
+                text = outfile.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
-                pass
+                text = ""
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         if code != 0 and not text.strip():
             text = (err or out).strip() or "Elevated command failed (UAC prompt cancelled?)"
         return code, text.strip()
@@ -290,6 +298,8 @@ $p = @(Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe' OR Name
         return [("Automatic (start at boot)", "Automatic"), ("Manual", "Manual"), ("Disabled", "Disabled")]
 
     def set_startup(self, svc: str, mode: str) -> None:
+        if mode not in ("Automatic", "Manual", "Disabled"):
+            raise ValueError(f"Unsupported startup mode: {mode!r}")
         self._try_then_elevate(f"Set-Service -Name {ps_quote(svc)} -StartupType {mode} -ErrorAction Stop")
 
     def start_interactive(self, root: Path):
@@ -335,31 +345,43 @@ $p = @(Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe' OR Name
             res[lp] = (min(cpu, 100.0), mem, len(seen))
         return res
 
+    @staticmethod
+    def _runner_cmd(root: Path, subcmd: str, args: list[str]) -> tuple[Path, list[str]]:
+        """Prefer bin/Runner.Listener.exe directly to avoid cmd.exe batch parsing."""
+        listener = root / "bin" / "Runner.Listener.exe"
+        if listener.is_file():
+            return listener, [subcmd, *args]
+        for a in args:
+            if any(c in a for c in "&|<>^%!\r\n"):
+                raise ValueError(f"Unsupported character in argument for config.cmd: {a!r}")
+        return root / "config.cmd", ([subcmd, *args] if subcmd == "remove" else args)
+
     def configure(self, root: Path, args: list[str], service: bool, log, secret: str) -> int:
         if service:
             args = args + ["--runasservice"]
-        log("> config.cmd " + " ".join("***" if a == secret else a for a in args))
+        exe, full_args = self._runner_cmd(root, "configure", args)
+        log(f"> {exe.name} " + " ".join("***" if a == secret else a for a in full_args))
         if service and not self.is_admin():
             log("Requesting elevation (UAC) to install the service...")
-            script = (f"Set-Location {ps_quote(root)}; & {ps_quote(root / 'config.cmd')} "
-                      + " ".join(map(ps_quote, args)))
+            script = (f"Set-Location {ps_quote(root)}; & {ps_quote(exe)} "
+                      + " ".join(map(ps_quote, full_args)))
             code, text = self.run_elevated(script)
             for line in text.splitlines():
                 log(line.replace(secret, "***"))
             return code
-        return stream_process([str(root / "config.cmd"), *args], root, log, secret)
+        return stream_process([str(exe), *full_args], root, log, secret)
 
     def unconfigure(self, root: Path, token: str, service: bool, log) -> int:
-        args = ["remove", "--token", token]
-        log("> config.cmd remove --token ***")
+        exe, full_args = self._runner_cmd(root, "remove", ["--token", token])
+        log(f"> {exe.name} remove --token ***")
         if service and not self.is_admin():
             log("Requesting elevation (UAC) to remove the service...")
-            code, text = self.run_elevated(f"Set-Location {ps_quote(root)}; & {ps_quote(root / 'config.cmd')} "
-                                           + " ".join(map(ps_quote, args)))
+            code, text = self.run_elevated(f"Set-Location {ps_quote(root)}; & {ps_quote(exe)} "
+                                           + " ".join(map(ps_quote, full_args)))
             for line in text.splitlines():
                 log(line.replace(token, "***"))
             return code
-        return stream_process([str(root / "config.cmd"), *args], root, log, token)
+        return stream_process([str(exe), *full_args], root, log, token)
 
     def _elevated_clean(self, path: Path) -> None:
         code, text = self.run_elevated(
@@ -501,15 +523,19 @@ class LinuxPlatform(BasePlatform):
         return out
 
     def service_action(self, svc: str, action: str, root: Path) -> None:
+        if action not in ("start", "stop", "restart"):
+            raise ValueError(f"Unsupported service action: {action!r}")
         unit = svc if svc.endswith(".service") else svc + ".service"
-        self._elevate_or_raise(f"systemctl {action} {shlex.quote(unit)}")
+        self._elevate_or_raise(f"systemctl {action} -- {shlex.quote(unit)}")
 
     def startup_modes(self) -> list[tuple[str, str]]:
         return [("Start at boot (enable)", "Automatic"), ("Don't start at boot (disable)", "Manual")]
 
     def set_startup(self, svc: str, mode: str) -> None:
+        if mode not in ("Automatic", "Manual"):
+            raise ValueError(f"Unsupported startup mode: {mode!r}")
         unit = shlex.quote(svc if svc.endswith(".service") else svc + ".service")
-        self._elevate_or_raise(f"systemctl {'enable' if mode == 'Automatic' else 'disable'} {unit}")
+        self._elevate_or_raise(f"systemctl {'enable' if mode == 'Automatic' else 'disable'} -- {unit}")
 
     TERMINALS = [
         ("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("konsole", ["-e"]),
