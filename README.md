@@ -13,6 +13,14 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -RunAsAdmin # one UAC pro
 ```
 To uninstall, use **Settings → Apps → GitHub Runner Manager**, or run `uninstall.ps1`.
 
+## Build - Linux 
+```
+#Build dist/github-runner-manager_<version>_all.deb using only the Python stdlib
+#(works on Windows, macOS or Linux - no dpkg-deb needed).
+
+python packaging/build_deb.py --maintainer "Name <email>"
+```
+
 ### Ubuntu, Linux Mint, Debian, Pop!_OS, elementary… (.deb)
 ```bash
 sudo apt install ./github-runner-manager_1.1.0_all.deb
