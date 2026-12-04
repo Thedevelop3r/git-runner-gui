@@ -151,10 +151,21 @@ def dir_size(p: Path, stop: threading.Event | None = None) -> int:
     return total
 
 
+_GH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
 def parse_github_url(url: str) -> tuple[str, str | None] | None:
     """https://github.com/owner[/repo] -> (owner, repo|None)."""
-    m = re.match(r"https?://github\.com/([^/\s]+)(?:/([^/\s]+?))?(?:\.git)?/?$", (url or "").strip())
-    return (m.group(1), m.group(2)) if m else None
+    m = re.match(r"^https?://github\.com/([^/\s?#]+)(?:/([^/\s?#]+?))?(?:\.git)?/?$", (url or "").strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    if owner in (".", "..") or not _GH_SEG_RE.match(owner):
+        return None
+    if repo is not None and (repo in (".", "..") or not _GH_SEG_RE.match(repo)):
+        return None
+    return (owner, repo)
 
 
 def api_base(url: str) -> str | None:
@@ -170,7 +181,14 @@ def runners_page_url(url: str) -> str:
         return f"https://github.com/{p[0]}/{p[1]}/settings/actions/runners"
     if p:
         return f"https://github.com/organizations/{p[0]}/settings/actions/runners"
-    return url
+    return ""
+
+
+def _build_run_url(meta: dict[str, str]) -> str:
+    repo, run_id = str(meta.get("repository") or ""), str(meta.get("run_id") or "")
+    if repo and run_id.isdigit() and _REPO_RE.match(repo) and ".." not in repo.split("/"):
+        return f"https://github.com/{repo}/actions/runs/{run_id}"
+    return ""
 
 
 def read_env_file(root: Path) -> list[str]:
@@ -196,6 +214,8 @@ def gh(args: list[str], stdin: str | None = None, timeout: int = 60) -> str:
 
 
 def gh_json(path: str, method: str = "GET", body: dict | None = None):
+    if not path or path.startswith("-"):
+        raise ValueError(f"Invalid GitHub API path: {path!r}")
     args = ["api", "-X", method, path, "-H", "Accept: application/vnd.github+json"]
     if body is not None:
         args += ["--input", "-"]
@@ -205,27 +225,44 @@ def gh_json(path: str, method: str = "GET", body: dict | None = None):
 
 def gh_token(url: str, kind: str) -> str:
     """kind = 'registration-token' or 'remove-token'."""
+    if kind not in ("registration-token", "remove-token"):
+        raise ValueError(f"Unsupported token kind: {kind!r}")
     base = api_base(url)
     if not base:
         raise RuntimeError("Only github.com repository/organization URLs are supported.")
-    return gh_json(f"{base}/actions/runners/{kind}", "POST")["token"]
+    res = gh_json(f"{base}/actions/runners/{kind}", "POST") or {}
+    if "token" not in res:
+        raise RuntimeError("GitHub API did not return a token.")
+    return res["token"]
 
 
 def gh_runners(url: str) -> list[dict]:
     base = api_base(url)
-    return gh_json(f"{base}/actions/runners?per_page=100").get("runners", []) if base else []
+    if not base:
+        return []
+    runners: list[dict] = []
+    for page in range(1, 51):
+        res = gh_json(f"{base}/actions/runners?per_page=100&page={page}") or {}
+        batch = res.get("runners", [])
+        runners.extend(batch)
+        if len(batch) < 100:
+            break
+    return runners
 
 
 def gh_runs(repo_url: str, limit: int = 30) -> list[dict]:
     p = parse_github_url(repo_url)
     if not p or not p[1]:
         return []
-    return gh_json(f"repos/{p[0]}/{p[1]}/actions/runs?per_page={limit}").get("workflow_runs", [])
+    res = gh_json(f"repos/{p[0]}/{p[1]}/actions/runs?per_page={int(limit)}") or {}
+    return res.get("workflow_runs", [])
 
 
 def gh_set_labels(url: str, runner_id: int, labels: list[str]) -> list[str]:
     base = api_base(url)
-    res = gh_json(f"{base}/actions/runners/{runner_id}/labels", "PUT", {"labels": labels})
+    if not base:
+        raise RuntimeError("Only github.com repository/organization URLs are supported.")
+    res = gh_json(f"{base}/actions/runners/{int(runner_id)}/labels", "PUT", {"labels": labels}) or {}
     return [l["name"] for l in res.get("labels", [])]
 
 
@@ -566,9 +603,7 @@ class JobTracker:
 
     @property
     def run_url(self) -> str:
-        if self.meta.get("repository") and self.meta.get("run_id"):
-            return f"https://github.com/{self.meta['repository']}/actions/runs/{self.meta['run_id']}"
-        return ""
+        return _build_run_url(self.meta)
 
     def feed(self, src: str, line: str, live: bool) -> None:
         m = TS_RE.match(line)
@@ -676,9 +711,7 @@ class JobRecord:
 
     @property
     def run_url(self) -> str:
-        if self.meta.get("repository") and self.meta.get("run_id"):
-            return f"https://github.com/{self.meta['repository']}/actions/runs/{self.meta['run_id']}"
-        return ""
+        return _build_run_url(self.meta)
 
 
 _history_cache: dict[str, tuple[tuple, JobRecord]] = {}

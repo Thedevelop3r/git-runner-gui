@@ -57,7 +57,11 @@ class BasePlatform:
         raise NotImplementedError
 
     def open_url(self, url: str) -> None:
+        import urllib.parse
         import webbrowser
+        parsed = urllib.parse.urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Refusing to open unsafe URL: {url!r}")
         webbrowser.open(url)
 
     def notify(self, title: str, message: str) -> None:

@@ -933,8 +933,9 @@ class App(tk.Tk):
 
     def open_github(self):
         r = self.selected()
-        if r and r.url:
-            PLATFORM.open_url(core.runners_page_url(r.url))
+        page = core.runners_page_url(r.url) if r and r.url else ""
+        if page:
+            PLATFORM.open_url(page)
 
     def add_folder(self):
         d = filedialog.askdirectory(title="Select a runner folder (contains .runner)")
