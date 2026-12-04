@@ -52,5 +52,5 @@ Pure Python, so it runs on Windows too; `dpkg-deb` is not needed.
 
 Keyboard: **F5** refreshes, **Ctrl+F** filters the log, **Ctrl+L** clears the log, **Esc** clears the filter.
 
-Settings are saved in `runner_manager.json` next to the app on Windows, and in
+Settings are saved in `%APPDATA%\GitHubRunnerManager\config.json` on Windows, and in
 `~/.config/github-runner-manager/config.json` on Linux.

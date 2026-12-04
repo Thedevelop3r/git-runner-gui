@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import collections
+import copy
 import glob
 import hashlib
 import json
@@ -15,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -32,9 +34,11 @@ APP_VERSION = "1.1.0"
 APP_DIR = Path(__file__).resolve().parent
 
 if IS_WIN:
-    CONFIG_PATH = APP_DIR / "runner_manager.json"
+    CONFIG_PATH = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "GitHubRunnerManager" / "config.json"
+    _LEGACY_WIN_CONFIG = APP_DIR / "runner_manager.json"
 else:
     CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "github-runner-manager" / "config.json"
+    _LEGACY_WIN_CONFIG = None
 
 DEFAULT_CONFIG = {
     "search_paths": PLATFORM.default_search_paths(),
@@ -65,20 +69,44 @@ META_RE = re.compile(r'"k": "(' + "|".join(META_KEYS) + r')",\s*"v": "([^"]*)"')
 # Small helpers
 # ==============================================================================
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    src = CONFIG_PATH
+    migrated = False
+    if not src.exists() and _LEGACY_WIN_CONFIG and _LEGACY_WIN_CONFIG.is_file():
+        src = _LEGACY_WIN_CONFIG
+        migrated = True
     try:
-        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        loaded = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cfg.update(loaded)
     except (OSError, ValueError):
-        pass
+        migrated = False
+    if migrated:
+        save_config(cfg)
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict) -> bool:
+    tmp_path = None
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(CONFIG_PATH.parent),
+            prefix=".config_", suffix=".tmp", delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_PATH)
+        return True
     except OSError:
-        pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
 
 
 def safe_mtime(p: Path) -> float:
