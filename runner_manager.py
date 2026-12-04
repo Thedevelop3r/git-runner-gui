@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import base64
 import collections
+import copy
 import os
 import platform
 import queue
+import re
 import sys
 import threading
 import time
@@ -61,18 +63,31 @@ def make_tree(parent, columns: list[tuple[str, str, int, bool]], height=8):
     return frame, tree
 
 
+_SIZE_RE = re.compile(r"^([\d.]+)\s*(B|KB|MB|GB|TB)$", re.I)
+_SIZE_MULT = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+_DUR_RE = re.compile(r"^(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?$")
+_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\s|$)")
+
+
+def sort_key(val: str):
+    s = (val or "").strip()
+    if m := _SIZE_RE.match(s):
+        return (0, float(m.group(1)) * _SIZE_MULT[m.group(2).upper()])
+    if s and (m := _DUR_RE.match(s)) and any(m.groups()):
+        h, mins, secs = (int(x or 0) for x in m.groups())
+        return (0, h * 3600 + mins * 60 + secs)
+    if m := _VER_RE.match(s):
+        return (0, int(m.group(1)) * 10 ** 6 + int(m.group(2)) * 10 ** 3 + int(m.group(3)))
+    try:
+        return (0, float(s.rstrip("%")))
+    except ValueError:
+        return (1, s.lower())
+
+
 def sort_tree(tree: ttk.Treeview, col: str):
     rev = getattr(tree, "_sort_rev", {}).get(col, False)
     items = [(tree.set(i, col), i) for i in tree.get_children("")]
-
-    def key(v):
-        s = v[0]
-        try:
-            return (0, float(s.split()[0].rstrip("%")))
-        except (ValueError, IndexError):
-            return (1, s.lower())
-
-    items.sort(key=key, reverse=rev)
+    items.sort(key=lambda v: sort_key(v[0]), reverse=rev)
     for idx, (_, i) in enumerate(items):
         tree.move(i, "", idx)
     tree._sort_rev = {col: not rev}
@@ -157,15 +172,20 @@ class RegisterDialog(tk.Toplevel):
         PLATFORM.open_url(core.runners_page_url(self.v["url"].get()) + "/new")
 
     def _gh_token(self):
+        url = self.v["url"].get()
         self.config(cursor="watch")
-        self.update()
-        try:
-            self.v["token"].set(core.gh_token(self.v["url"].get(), "registration-token"))
-            messagebox.showinfo("Token", "Registration token fetched (valid for 1 hour).", parent=self)
-        except Exception as e:
-            messagebox.showerror("gh", str(e), parent=self)
-        finally:
+
+        def done(tok, err):
+            if not self.winfo_exists():
+                return
             self.config(cursor="")
+            if err:
+                messagebox.showerror("gh", str(err), parent=self)
+                return
+            self.v["token"].set(tok)
+            messagebox.showinfo("Token", "Registration token fetched (valid for 1 hour).", parent=self)
+
+        self.master.bg(lambda: core.gh_token(url, "registration-token"), done, label="Fetching registration token...")
 
     def _ok(self):
         vals = {k: v.get() for k, v in self.v.items()}
@@ -291,7 +311,11 @@ class MaintenanceDialog(tk.Toplevel):
                     lambda res, err: self._after(err, "Work folder cleaned."))
 
     def clean_diag(self):
-        days = max(1, int(self.days.get()))
+        try:
+            days = max(1, int(self.days.get()))
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Invalid value", "Enter a valid number of days (1 or more).", parent=self)
+            return
         keep = set()
         for pat in ("Runner_*.log", "Worker_*.log"):
             fs = sorted(self.diag_dir.glob(pat), key=core.safe_mtime)
@@ -324,6 +348,8 @@ class App(tk.Tk):
         self.cfg = core.load_config()
         self.runners: dict[str, RunnerInfo] = {}
         self.managed: dict = {}
+        self._managed_lock = threading.Lock()
+        self._stats_stop = threading.Event()
         self.calls: queue.Queue = queue.Queue()
         self.logq: queue.Queue = queue.Queue()
         self.tailer: LogTailer | None = None
@@ -340,6 +366,8 @@ class App(tk.Tk):
         self.stats: dict[int, tuple[float, int, int]] = {}
         self.gh_info: dict[str, dict] = {}          # runner key -> GitHub runner object
         self.gh_error = ""
+        self.gh_tab_gen = 0
+        self._pending_start_key: str | None = None
         self.latest_version = ""
         self.history: list[core.JobRecord] = []
         self.gh_runs_data: list[dict] = []
@@ -401,7 +429,8 @@ class App(tk.Tk):
         self.tree.tag_configure("Stopped", foreground="#cf222e")
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._on_select())
         self.tree.bind("<Button-3>", self._context_menu)
-        self.tree.bind("<Double-1>", lambda e: (self.nb.select(0), self.back_to_live()))
+        self.tree.bind("<Double-1>", lambda e: self.tree.identify_region(e.x, e.y) == "cell"
+                       and (self.nb.select(0), self.back_to_live()))
 
         self.btns = {}
         for key, text, cmd in [
@@ -527,7 +556,8 @@ class App(tk.Tk):
         sf, self.steps = make_tree(jf, [("step", "Step", 260, True), ("status", "Status", 80, False),
                                         ("dur", "Duration", 70, False)], height=10)
         sf.pack(fill="both", expand=True)
-        self.steps.bind("<Double-1>", self._jump_to_step)
+        self.steps.bind("<Double-1>", lambda e: self.steps.identify_region(e.x, e.y) == "cell"
+                        and self._jump_to_step(e))
         for c in ("step", "status", "dur"):
             self.steps.heading(c, command=lambda: None)  # keep execution order
 
@@ -566,7 +596,8 @@ class App(tk.Tk):
                 ("steps", "Steps", 50, False), ("failed", "Failed step", 200, True)]
         hf, self.htree = make_tree(tab, cols, height=12)
         hf.pack(fill="both", expand=True, padx=4, pady=4)
-        self.htree.bind("<Double-1>", lambda e: self.view_history_job())
+        self.htree.bind("<Double-1>", lambda e: self.htree.identify_region(e.x, e.y) == "cell"
+                        and self.view_history_job())
         self.htree.bind("<Button-3>", self._history_menu)
         ttk.Label(tab, text="Double-click a job to replay its full log and steps. Right-click for more.",
                   foreground="gray").pack(anchor="w", padx=6, pady=(0, 4))
@@ -612,7 +643,8 @@ class App(tk.Tk):
                                           ("actor", "Actor", 100, False), ("created", "Created", 125, False),
                                           ("dur", "Duration", 75, False)], height=8)
         wf.pack(fill="both", expand=True)
-        self.gh_runs.bind("<Double-1>", lambda e: self.run_open())
+        self.gh_runs.bind("<Double-1>", lambda e: self.gh_runs.identify_region(e.x, e.y) == "cell"
+                          and self.run_open())
 
     def _build_console_tab(self):
         tab = ttk.Frame(self.nb)
@@ -630,9 +662,14 @@ class App(tk.Tk):
             return "#f0f0f0"
 
     def _bind_keys(self):
-        self.bind_all("<F5>", lambda e: (self.refresh(), self.load_history()))
-        self.bind_all("<Control-f>", lambda e: (self.nb.select(0), self.filter_entry.focus_set()))
-        self.bind_all("<Control-l>", lambda e: self._clear_log())
+        def only_main(fn):
+            def _h(e):
+                if e.widget.winfo_toplevel() is self:
+                    fn()
+            return _h
+        self.bind_all("<F5>", only_main(lambda: (self.refresh(), self.load_history())))
+        self.bind_all("<Control-f>", only_main(lambda: (self.nb.select(0), self.filter_entry.focus_set())))
+        self.bind_all("<Control-l>", only_main(self._clear_log))
         self.filter_entry.bind("<Escape>", lambda e: self.filter_var.set(""))
 
     # ================================================================== plumbing
@@ -700,7 +737,8 @@ class App(tk.Tk):
         if self.refreshing:
             return
         self.refreshing = True
-        self.bg(lambda: core.discover(self.cfg), self._refresh_done)
+        cfg_snap = copy.deepcopy(self.cfg)
+        self.bg(lambda: core.discover(cfg_snap), self._refresh_done)
 
     def _row_values(self, r: RunnerInfo):
         job = r.current_job if r.status == "Busy" else (f"last: {r.last_result}" if r.last_result else "")
@@ -731,8 +769,13 @@ class App(tk.Tk):
                 self.tree.insert("", "end", iid=r.key, values=self._row_values(r), tags=(tag,))
         for iid in existing - set(self.runners):
             self.tree.delete(iid)
-        if not (prev and prev[0] in self.runners) and res:
-            self.tree.selection_set(res[0].key)
+        if not (prev and prev[0] in self.runners):
+            if res:
+                self.tree.selection_set(res[0].key)
+            elif self.tailer:
+                self.tailer.stop()
+                self.tailer = None
+                self.tail_key = None
         online = sum(r.online for r in res)
         busy = sum(r.status == "Busy" for r in res)
         self.summary.config(text=f"{len(res)} runner(s) · {online} online · {busy} busy")
@@ -743,9 +786,14 @@ class App(tk.Tk):
         if self.first_refresh:
             self.first_refresh = False
             self.load_history()
-        for k, proc in list(self.managed.items()):
-            if proc.poll() is not None:
-                self.managed.pop(k, None)
+        with self._managed_lock:
+            for k, proc in list(self.managed.items()):
+                if proc.poll() is not None:
+                    self.managed.pop(k, None)
+        if self._pending_start_key and self._pending_start_key in self.runners:
+            key = self._pending_start_key
+            self._pending_start_key = None
+            self._start_key(key)
 
     def _notify_transitions(self, res: list[RunnerInfo]):
         for r in res:
@@ -754,17 +802,18 @@ class App(tk.Tk):
             self.prev_state[r.key] = now
             if self.first_refresh or prev is None:
                 continue
-            if prev[0] != "Busy" and now[0] == "Busy":
+            if prev[0] in ("Idle", "Busy") and now[0] not in ("Idle", "Busy"):
+                self._notify(f"⚠ {r.name} went offline", f"Status: {now[0]}")
+                self.console_write(f"{r.name}: went offline ({now[0]})", "err")
+            elif prev[0] != "Busy" and now[0] == "Busy":
                 self._notify(f"▶ {r.name}: job started", r.current_job or "")
                 self.console_write(f"{r.name}: job started — {r.current_job}", "hdr")
-            elif prev[0] == "Busy" and now[0] != "Busy":
+            elif prev[0] == "Busy" and now[0] == "Idle":
                 icon = "✔" if r.last_result == "Succeeded" else "✖"
                 self._notify(f"{icon} {r.name}: job {r.last_result or 'finished'}", prev[1] or "")
                 self.console_write(f"{r.name}: job finished ({r.last_result}) — {prev[1]}",
                                    "hdr" if r.last_result == "Succeeded" else "err")
                 self.after(1500, self.load_history)
-            elif prev[0] in ("Idle", "Busy") and now[0] not in ("Idle", "Busy"):
-                self._notify(f"⚠ {r.name} went offline", f"Status: {now[0]}")
 
     def _notify(self, title, msg):
         if self.notify_var.get():
@@ -779,14 +828,16 @@ class App(tk.Tk):
         self.after(int(self.cfg.get("refresh_seconds", 5)) * 1000, self._schedule_auto_refresh)
 
     def _stats_loop(self):
-        while True:
+        while not self._stats_stop.is_set():
             pids = [r.listener_pid for r in list(self.runners.values()) if r.listener_pid]
             try:
                 stats = PLATFORM.process_stats(pids)
             except Exception:
                 stats = {}
+            if self._stats_stop.is_set():
+                break
             self.ui(self._apply_stats, stats)
-            time.sleep(4)
+            self._stats_stop.wait(4)
 
     def _apply_stats(self, stats):
         self.stats = stats
@@ -799,9 +850,8 @@ class App(tk.Tk):
     def _on_select(self):
         self._update_buttons()
         r = self.selected()
-        if r and (r.key != self.tail_key or self.history_mode):
-            if not self.history_mode:
-                self.start_tail(r)
+        if r and r.key != self.tail_key and not self.history_mode:
+            self.start_tail(r)
         if self.h_scope.get() == "Selected runner":
             self.render_history()
         if self.nb.index("current") == 2:
@@ -829,7 +879,7 @@ class App(tk.Tk):
         m = tk.Menu(self, tearoff=False)
         m.add_command(label="Start", command=lambda: self.runner_action("start"), state="disabled" if r.online else "normal")
         m.add_command(label="Stop", command=lambda: self.runner_action("stop"), state="normal" if r.online else "disabled")
-        m.add_command(label="Restart", command=lambda: self.runner_action("restart"))
+        m.add_command(label="Restart", command=lambda: self.runner_action("restart"), state="normal" if r.online else "disabled")
         m.add_separator()
         m.add_command(label="Show job history", command=lambda: (self.h_scope.set("Selected runner"),
                                                                 self.render_history(), self.nb.select(1)))
@@ -851,7 +901,8 @@ class App(tk.Tk):
             return
         if action in ("stop", "restart"):
             pids = []
-            p = self.managed.pop(r.key, None)
+            with self._managed_lock:
+                p = self.managed.pop(r.key, None)
             if p is not None and p.poll() is None and IS_WIN:
                 pids.append(p.pid)
             if r.listener_pid:
@@ -865,7 +916,9 @@ class App(tk.Tk):
                 time.sleep(1.5)
             if not (r.root / PLATFORM.run_script).exists():
                 raise RuntimeError(f"{PLATFORM.run_script} not found in {r.root}")
-            self.managed[r.key] = PLATFORM.start_interactive(r.root)
+            proc = PLATFORM.start_interactive(r.root)
+            with self._managed_lock:
+                self.managed[r.key] = proc
             self.log_from_thread(f"{r.name}: started interactively.")
 
     def runner_action(self, action: str, r: RunnerInfo | None = None):
@@ -935,31 +988,49 @@ class App(tk.Tk):
         if r := self.selected():
             MaintenanceDialog(self, r)
 
+    def _safe_open_path(self, p: Path):
+        try:
+            PLATFORM.open_path(p)
+        except OSError as e:
+            messagebox.showerror("Open path", str(e))
+
+    def _safe_open_url(self, url: str):
+        try:
+            PLATFORM.open_url(url)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Open URL", str(e))
+
     def open_folder(self):
         if r := self.selected():
-            PLATFORM.open_path(r.root)
+            self._safe_open_path(r.root)
 
     def open_diag(self):
         r = self.runners.get(self.tail_key or "") or self.selected()
         if r and (r.root / "_diag").exists():
-            PLATFORM.open_path(r.root / "_diag")
+            self._safe_open_path(r.root / "_diag")
 
     def open_github(self):
         r = self.selected()
         page = core.runners_page_url(r.url) if r and r.url else ""
         if page:
-            PLATFORM.open_url(page)
+            self._safe_open_url(page)
+
+    def _add_extra_runner(self, path: Path):
+        key = core._norm(path)
+        existing = {core._norm(Path(p)) for p in self.cfg["extra_runners"]}
+        if key not in existing:
+            self.cfg["extra_runners"].append(str(path.resolve()))
+            core.save_config(self.cfg)
 
     def add_folder(self):
         d = filedialog.askdirectory(title="Select a runner folder (contains .runner)")
         if not d:
             return
-        if not (Path(d) / ".runner").exists():
+        p = Path(d)
+        if not (p / ".runner").exists():
             messagebox.showwarning("Not a runner", "That folder has no .runner file (not a configured runner).")
             return
-        if d not in self.cfg["extra_runners"]:
-            self.cfg["extra_runners"].append(d)
-            core.save_config(self.cfg)
+        self._add_extra_runner(p)
         self.refresh()
 
     # ================================================================== register / remove
@@ -990,9 +1061,6 @@ class App(tk.Tk):
             code = PLATFORM.configure(root, args, o["service"], self.log_from_thread, o["token"])
             if code != 0 or not (root / ".runner").exists():
                 raise RuntimeError(f"{PLATFORM.config_script} exited with code {code}")
-            if str(root) not in self.cfg["extra_runners"]:
-                self.cfg["extra_runners"].append(str(root))
-                core.save_config(self.cfg)
             return root
 
         def done(root, err):
@@ -1000,12 +1068,16 @@ class App(tk.Tk):
                 self.console_write(f"Registration failed: {err}", "err")
                 messagebox.showerror("Register runner", str(err))
                 return
+            self._add_extra_runner(Path(root))
             self.console_write(f"Runner registered in {root}", "hdr")
-            self.refresh()
             if o["service"]:
+                self.refresh()
                 messagebox.showinfo("Registered", "Runner registered and installed as a service.")
             elif messagebox.askyesno("Registered", "Runner registered. Start it now (interactive)?"):
-                self.after(2000, lambda: self._start_key(core._norm(Path(root))))
+                self._pending_start_key = core._norm(Path(root))
+                self.refresh()
+            else:
+                self.refresh()
 
         self.console_write(f"Registering runner '{o['name']}' for {o['url']}...", "hdr")
         self.bg(do, done, label="Registering runner...")
@@ -1023,40 +1095,50 @@ class App(tk.Tk):
                                    f"Unregister '{r.name}' from {r.url} and remove its local configuration"
                                    f"{' and service' if r.service else ''}?\n\nThe folder's files stay on disk."):
             return
-        token = None
+
+        def start_removal(token: str | None):
+            if not token:
+                token = simpledialog.askstring(
+                    "Removal token",
+                    "Paste a removal token (GitHub → Settings → Actions → Runners → runner → Remove):",
+                    show="•", parent=self,
+                )
+            if not token:
+                return
+            self.nb.select(3)
+
+            def do():
+                if not r.service and r.online:
+                    self._do_action(r, "stop")
+                    time.sleep(1)
+                code = PLATFORM.unconfigure(r.root, token, bool(r.service), self.log_from_thread)
+                if code != 0:
+                    raise RuntimeError(f"{PLATFORM.config_script} remove exited with code {code}")
+
+            def done(_, err):
+                if err:
+                    messagebox.showerror("Remove runner", str(err))
+                else:
+                    self.cfg["extra_runners"] = [
+                        k for k in self.cfg["extra_runners"] if core._norm(Path(k)) != r.key
+                    ]
+                    core.save_config(self.cfg)
+                    self.console_write(f"Runner '{r.name}' removed.", "hdr")
+                self.refresh()
+
+            self.bg(do, done, label=f"Removing {r.name}...")
+
         if core.gh_available():
-            try:
-                token = core.gh_token(r.url, "remove-token")
-                self.console_write("Fetched removal token via gh.")
-            except Exception as e:
-                self.console_write(f"gh could not fetch a removal token: {e}", "err")
-        if not token:
-            token = simpledialog.askstring("Removal token", "Paste a removal token (GitHub → Settings → Actions → "
-                                           "Runners → runner → Remove):", show="•", parent=self)
-        if not token:
-            return
-        self.nb.select(3)
-
-        def do():
-            if not r.service and r.online:
-                self._do_action(r, "stop")
-                time.sleep(1)
-            code = PLATFORM.unconfigure(r.root, token, bool(r.service), self.log_from_thread)
-            if code != 0:
-                raise RuntimeError(f"{PLATFORM.config_script} remove exited with code {code}")
-            for k in list(self.cfg["extra_runners"]):
-                if core._norm(Path(k)) == r.key:
-                    self.cfg["extra_runners"].remove(k)
-            core.save_config(self.cfg)
-
-        def done(_, err):
-            if err:
-                messagebox.showerror("Remove runner", str(err))
-            else:
-                self.console_write(f"Runner '{r.name}' removed.", "hdr")
-            self.refresh()
-
-        self.bg(do, done, label=f"Removing {r.name}...")
+            def got_tok(tok, err):
+                if err:
+                    self.console_write(f"gh could not fetch a removal token: {err}", "err")
+                    start_removal(None)
+                else:
+                    self.console_write("Fetched removal token via gh.")
+                    start_removal(tok)
+            self.bg(lambda: core.gh_token(r.url, "remove-token"), got_tok, label="Fetching removal token...")
+        else:
+            start_removal(None)
 
     # ================================================================== labels / debug
     def edit_labels(self):
@@ -1220,7 +1302,10 @@ class App(tk.Tk):
         if not r:
             return
         p = core.parse_github_url(r.url)
+        target_base = core.api_base(r.url)
         self.gh_title.config(text=f"{r.url.replace('https://github.com/', '')}")
+        self.gh_tab_gen += 1
+        req_gen = self.gh_tab_gen
 
         def do():
             runners = core.gh_runners(r.url)
@@ -1228,12 +1313,17 @@ class App(tk.Tk):
             return runners, runs
 
         def done(res, err):
+            if req_gen != self.gh_tab_gen:
+                return
             if err:
                 self.gh_msg.config(text=f"GitHub: {err}")
                 return
             self.gh_msg.config(text="" if p and p[1] else "Organization runner: workflow runs are listed per repository.")
             runners, runs = res
-            local_ids = {x.agent_id for x in self.runners.values()}
+            local_ids = {
+                x.agent_id for x in self.runners.values()
+                if x.agent_id is not None and core.api_base(x.url) == target_base
+            }
             self.gh_rtree.delete(*self.gh_rtree.get_children())
             for g in runners:
                 self.gh_rtree.insert("", "end", iid=str(g["id"]), tags=(g.get("status", ""),), values=(
@@ -1271,7 +1361,7 @@ class App(tk.Tk):
 
     def run_open(self):
         if run := self._selected_run():
-            PLATFORM.open_url(run["html_url"])
+            self._safe_open_url(run.get("html_url", ""))
 
     def run_cancel(self):
         run = self._selected_run()
@@ -1299,7 +1389,7 @@ class App(tk.Tk):
         r = self.selected()
         p = core.parse_github_url(r.url) if r else None
         if p:
-            PLATFORM.open_url(f"https://github.com/{p[0]}/{p[1]}/actions" if p[1] else f"https://github.com/{p[0]}")
+            self._safe_open_url(f"https://github.com/{p[0]}/{p[1]}/actions" if p[1] else f"https://github.com/{p[0]}")
 
     # ================================================================== history
     def load_history(self):
@@ -1376,9 +1466,9 @@ class App(tk.Tk):
         x = self._shown_history[int(iid)]
         m = tk.Menu(self, tearoff=False)
         m.add_command(label="View log & steps", command=self.view_history_job)
-        m.add_command(label="Open run on GitHub", command=lambda: PLATFORM.open_url(x.run_url),
+        m.add_command(label="Open run on GitHub", command=lambda: self._safe_open_url(x.run_url),
                       state="normal" if x.run_url else "disabled")
-        m.add_command(label="Open log file", command=lambda: PLATFORM.open_path(x.path))
+        m.add_command(label="Open log file", command=lambda: self._safe_open_path(x.path))
         m.tk_popup(event.x_root, event.y_root)
 
     def view_history_job(self):
@@ -1481,10 +1571,20 @@ class App(tk.Tk):
         for src, line, tag in items:
             args += [f"{src}│ ", "src", line + "\n", tag]
         t.configure(state="normal")
+        start_idx = t.index("end-1c")
         t.insert("end", *args)
+        flt = self.filter_var.get().strip()
+        if flt:
+            idx = start_idx
+            while idx := t.search(flt, idx, stopindex="end", nocase=True):
+                col = int(idx.split(".")[1])
+                end = f"{idx}+{len(flt)}c"
+                if col >= 3:
+                    t.tag_add("hit", idx, end)
+                idx = end
         n = int(t.index("end-1c").split(".")[0])
         if n > MAX_LOG_LINES:
-            t.delete("1.0", f"{n - MAX_LOG_LINES}.0")
+            t.delete("1.0", f"{n - MAX_LOG_LINES + 1}.0")
         t.configure(state="disabled")
         if self.follow_var.get() and (at_bottom or len(items) > 50) and not self.history_mode:
             t.see("end")
@@ -1500,13 +1600,6 @@ class App(tk.Tk):
         self.logtext.delete("1.0", "end")
         self.logtext.configure(state="disabled")
         self._append([b for b in self.buffer if self._visible(b)])
-        flt = self.filter_var.get().strip()
-        if flt:
-            idx = "1.0"
-            while idx := self.logtext.search(flt, idx, stopindex="end", nocase=True):
-                end = f"{idx}+{len(flt)}c"
-                self.logtext.tag_add("hit", idx, end)
-                idx = end
         self.logtext.see("end")
 
     def _clear_log(self):
@@ -1516,24 +1609,30 @@ class App(tk.Tk):
     def _save_log(self):
         p = filedialog.asksaveasfilename(defaultextension=".log", filetypes=[("Log", "*.log"), ("All", "*.*")])
         if p:
-            Path(p).write_text("\n".join(f"{s}| {l}" for s, l, t in self.buffer if self._visible((s, l, t))),
-                               encoding="utf-8")
+            try:
+                Path(p).write_text("\n".join(f"{s}| {l}" for s, l, t in self.buffer if self._visible((s, l, t))),
+                                   encoding="utf-8")
+            except OSError as e:
+                messagebox.showerror("Save log", str(e))
+
+    def _format_job_header(self) -> str:
+        tr = self.tracker
+        if not tr.job:
+            return "— no job seen in the current worker log —"
+        state = tr.result or ("Running" if tr.steps else "Starting")
+        done = sum(1 for s in tr.steps if s["status"] != "Running")
+        meta = tr.meta
+        extra = " · ".join(x for x in [meta.get("workflow"), meta.get("repository"),
+                                       meta.get("ref_name") and f"branch {meta['ref_name']}",
+                                       meta.get("run_number") and f"run #{meta['run_number']}",
+                                       meta.get("event_name"), meta.get("actor") and f"by {meta['actor']}"] if x)
+        return (f"{tr.job}\n{extra}\n{state} · {done}/{len(tr.steps)} steps · "
+                f"{fmt_duration(tr.started, tr.ended if tr.result else None)}")
 
     def _render_job(self):
         tr = self.tracker
         tr.changed = False
-        if tr.job:
-            state = tr.result or ("Running" if tr.steps else "Starting")
-            done = sum(1 for s in tr.steps if s["status"] != "Running")
-            meta = tr.meta
-            extra = " · ".join(x for x in [meta.get("workflow"), meta.get("repository"),
-                                           meta.get("ref_name") and f"branch {meta['ref_name']}",
-                                           meta.get("run_number") and f"run #{meta['run_number']}",
-                                           meta.get("event_name"), meta.get("actor") and f"by {meta['actor']}"] if x)
-            self.job_label.config(text=f"{tr.job}\n{extra}\n{state} · {done}/{len(tr.steps)} steps · "
-                                       f"{fmt_duration(tr.started, tr.ended if tr.result else None)}")
-        else:
-            self.job_label.config(text="— no job seen in the current worker log —")
+        self.job_label.config(text=self._format_job_header())
         self.run_btn.config(state="normal" if tr.run_url else "disabled")
         self.steps.delete(*self.steps.get_children())
         for i, s in enumerate(tr.steps):
@@ -1544,10 +1643,12 @@ class App(tk.Tk):
 
     def _open_tracked_run(self):
         if self.tracker.run_url:
-            PLATFORM.open_url(self.tracker.run_url)
+            self._safe_open_url(self.tracker.run_url)
 
     def _tick_job_durations(self):
         tr = self.tracker
+        if tr.job and not tr.result and tr.started:
+            self.job_label.config(text=self._format_job_header())
         for i, s in enumerate(tr.steps):
             if s["status"] == "Running" and self.steps.exists(str(i)):
                 self.steps.set(str(i), "dur", fmt_duration(s["start"], None))
@@ -1565,6 +1666,7 @@ class App(tk.Tk):
             self.logtext.tag_add("sel", idx, f"{idx} lineend")
 
     def _on_close(self):
+        self._stats_stop.set()
         if self.tailer:
             self.tailer.stop()
         self.destroy()
