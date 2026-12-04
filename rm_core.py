@@ -17,6 +17,7 @@ import subprocess
 import tarfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
@@ -788,6 +789,64 @@ def runner_arch() -> str:
     return "x64"
 
 
+def _is_within_dir(base: Path, target: Path) -> bool:
+    try:
+        base_r = str(base.resolve())
+        target_r = str(target.resolve())
+        return os.path.commonpath([base_r, target_r]) == base_r
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_download_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    allowed = host == "github.com" or host.endswith(".github.com") or host.endswith(".githubusercontent.com")
+    if parsed.scheme != "https" or not allowed:
+        raise RuntimeError(f"Refusing to download runner from untrusted URL: {url}")
+
+
+def _safe_extract_zip(archive: Path, dest: Path) -> None:
+    dest_r = dest.resolve()
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            name = info.filename
+            if name.startswith(("/", "\\")) or Path(name).is_absolute():
+                raise RuntimeError(f"Unsafe absolute path in zip archive: {name}")
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise RuntimeError(f"Refusing symlink entry in zip archive: {name}")
+            if not _is_within_dir(dest_r, dest_r / name):
+                raise RuntimeError(f"Path traversal detected in zip archive: {name}")
+        z.extractall(dest_r)
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> None:
+    dest_r = dest.resolve()
+    with tarfile.open(archive) as t:
+        for m in t.getmembers():
+            if m.isdev() or m.isfifo():
+                raise RuntimeError(f"Refusing special file in tar archive: {m.name}")
+            if m.name.startswith(("/", "\\")) or Path(m.name).is_absolute():
+                raise RuntimeError(f"Unsafe absolute path in tar archive: {m.name}")
+            target = dest_r / m.name
+            if not _is_within_dir(dest_r, target):
+                raise RuntimeError(f"Path traversal detected in tar archive: {m.name}")
+            if m.issym():
+                link_target = Path(m.linkname)
+                resolved_link = link_target if link_target.is_absolute() else (target.parent / link_target)
+                if not _is_within_dir(dest_r, resolved_link):
+                    raise RuntimeError(f"Escaping symlink in tar archive: {m.name} -> {m.linkname}")
+            elif m.islnk():
+                link_target = Path(m.linkname)
+                resolved_link = link_target if link_target.is_absolute() else (dest_r / link_target)
+                if not _is_within_dir(dest_r, resolved_link):
+                    raise RuntimeError(f"Escaping hardlink in tar archive: {m.name} -> {m.linkname}")
+        if hasattr(tarfile, "tar_filter"):
+            t.extractall(dest_r, filter="tar")
+        else:
+            t.extractall(dest_r)
+
+
 def download_runner(dest: Path, log) -> None:
     osname = "win" if IS_WIN else ("osx" if platform.system() == "Darwin" else "linux")
     arch = runner_arch()
@@ -801,37 +860,37 @@ def download_runner(dest: Path, log) -> None:
     asset = next((a for a in rel.get("assets", []) if pat.fullmatch(a["name"])), None)
     if not asset:
         raise RuntimeError(f"No {osname}-{arch} asset in release {rel.get('tag_name')}")
-    sha = re.search(rf"<!-- BEGIN SHA {osname}-{arch} -->([0-9a-f]{{64}})<!-- END SHA {osname}-{arch} -->",
-                    rel.get("body") or "")
+    sha = re.search(rf"<!-- BEGIN SHA {osname}-{arch} -->\s*([0-9a-f]{{64}})\s*<!-- END SHA {osname}-{arch} -->",
+                    rel.get("body") or "", re.I)
+    if not sha:
+        raise RuntimeError(f"No published SHA-256 checksum for {osname}-{arch} in release {rel.get('tag_name')}")
+    dl_url = asset["browser_download_url"]
+    _validate_download_url(dl_url)
     archive = dest / asset["name"]
     log(f"Downloading {asset['name']} ({asset['size'] / 1e6:.1f} MB)...")
-    h = hashlib.sha256()
-    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "runner-manager"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(archive, "wb") as f:
-        total, done, last_pct = asset["size"], 0, -10
-        while chunk := r.read(1024 * 256):
-            f.write(chunk)
-            h.update(chunk)
-            done += len(chunk)
-            pct = int(done * 100 / total) if total else 0
-            if pct >= last_pct + 10:
-                log(f"  {pct}%")
-                last_pct = pct
-    if sha and h.hexdigest() != sha.group(1):
+    try:
+        h = hashlib.sha256()
+        req = urllib.request.Request(dl_url, headers={"User-Agent": "runner-manager"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(archive, "wb") as f:
+            total, done, last_pct = asset["size"], 0, -10
+            while chunk := r.read(1024 * 256):
+                f.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                pct = int(done * 100 / total) if total else 0
+                if pct >= last_pct + 10:
+                    log(f"  {pct}%")
+                    last_pct = pct
+        if h.hexdigest().lower() != sha.group(1).lower():
+            raise RuntimeError("SHA-256 checksum mismatch - download discarded")
+        log("Checksum OK.")
+        log("Extracting...")
+        if ext == "zip":
+            _safe_extract_zip(archive, dest)
+        else:
+            _safe_extract_tar(archive, dest)
+    finally:
         archive.unlink(missing_ok=True)
-        raise RuntimeError("SHA-256 checksum mismatch - download discarded")
-    log("Checksum OK." if sha else "No published checksum found; skipping verification.")
-    log("Extracting...")
-    if ext == "zip":
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(dest)
-    else:
-        with tarfile.open(archive) as t:
-            if hasattr(tarfile, "data_filter"):
-                t.extractall(dest, filter="tar")
-            else:
-                t.extractall(dest)
-    archive.unlink(missing_ok=True)
     log("Runner package ready.")
     if not IS_WIN:
         log("Tip: if the runner fails to start, install its dependencies once with "
