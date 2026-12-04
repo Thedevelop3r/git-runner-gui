@@ -66,36 +66,46 @@ fi
 exit 0
 """
 
-COPYRIGHT = f"""Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: {PKG}
+def _read_lf(path: Path) -> bytes:
+    return path.read_bytes().replace(b"\r\n", b"\n")
 
-Files: *
-Copyright: {time.strftime('%Y')} GitHub Runner Manager authors
-License: MIT
- Permission is hereby granted, free of charge, to any person obtaining a copy
- of this software, to deal in the Software without restriction.
-"""
+
+def _copyright_text() -> str:
+    lic = ROOT / "LICENSE"
+    if lic.is_file():
+        body = "\n".join(" " + (l if l else ".") for l in lic.read_text(encoding="utf-8").splitlines())
+    else:
+        body = " Permission is hereby granted, free of charge, to any person obtaining a copy of this software."
+    return (
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+        f"Upstream-Name: {PKG}\n\n"
+        "Files: *\n"
+        f"Copyright: {time.strftime('%Y')} GitHub Runner Manager authors\n"
+        "License: MIT\n"
+        f"{body}\n"
+    )
 
 
 def build_files() -> dict[str, tuple[bytes, int]]:
     """path inside package -> (content, mode)"""
     files: dict[str, tuple[bytes, int]] = {}
     for f in APP_FILES:
-        files[f"{LIB}/{f}"] = ((ROOT / f).read_bytes(), 0o755 if f == "runner_manager.py" else 0o644)
+        files[f"{LIB}/{f}"] = (_read_lf(ROOT / f), 0o755 if f == "runner_manager.py" else 0o644)
     files[f"usr/bin/{PKG}"] = (LAUNCHER.encode(), 0o755)
     files[f"usr/share/applications/{PKG}.desktop"] = (DESKTOP.encode(), 0o644)
     for n in (32, 48, 64, 128, 256):
         files[f"usr/share/icons/hicolor/{n}x{n}/apps/{PKG}.png"] = (rm_core.png_bytes(n), 0o644)
     files[f"usr/share/pixmaps/{PKG}.png"] = (rm_core.png_bytes(128), 0o644)
-    files[f"usr/share/doc/{PKG}/copyright"] = (COPYRIGHT.encode(), 0o644)
+    files[f"usr/share/doc/{PKG}/copyright"] = (_copyright_text().encode(), 0o644)
     if (ROOT / "README.md").exists():
-        files[f"usr/share/doc/{PKG}/README.md"] = ((ROOT / "README.md").read_bytes(), 0o644)
+        files[f"usr/share/doc/{PKG}/README.md"] = (_read_lf(ROOT / "README.md"), 0o644)
     return files
 
 
-def tar_gz(entries: dict[str, tuple[bytes, int]], add_dirs: bool) -> bytes:
+def tar_gz(entries: dict[str, tuple[bytes, int]], add_dirs: bool, mtime: int | None = None) -> bytes:
     buf = io.BytesIO()
-    mtime = int(time.time())
+    if mtime is None:
+        mtime = int(os.environ.get("SOURCE_DATE_EPOCH", int(time.time())))
     with gzip.GzipFile(fileobj=buf, mode="wb", mtime=mtime) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tar:
             def info(name, mode, size=0, kind=tarfile.REGTYPE):
@@ -112,14 +122,17 @@ def tar_gz(entries: dict[str, tuple[bytes, int]], add_dirs: bool) -> bytes:
                         dirs.add("/".join(parts[:i]))
                 for d in sorted(dirs):
                     tar.addfile(info(d, 0o755, kind=tarfile.DIRTYPE))
+            else:
+                tar.addfile(info("", 0o755, kind=tarfile.DIRTYPE))
             for path, (data, mode) in sorted(entries.items()):
                 tar.addfile(info(path, mode, len(data)), io.BytesIO(data))
     return buf.getvalue()
 
 
-def ar_archive(members: list[tuple[str, bytes]]) -> bytes:
+def ar_archive(members: list[tuple[str, bytes]], mtime: int | None = None) -> bytes:
     out = bytearray(b"!<arch>\n")
-    mtime = int(time.time())
+    if mtime is None:
+        mtime = int(os.environ.get("SOURCE_DATE_EPOCH", int(time.time())))
     for name, data in members:
         hdr = f"{name:<16}{mtime:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode()
         assert len(hdr) == 60
@@ -155,6 +168,7 @@ Description: Desktop manager for GitHub Actions self-hosted runners
  Follow the runner's diagnostic logs and step output live with a per-job step
  tracker, browse job history, see workflow runs and edit runner labels (gh).
 """
+    mtime = int(os.environ.get("SOURCE_DATE_EPOCH", int(time.time())))
     md5sums = "".join(f"{hashlib.md5(d).hexdigest()}  {p}\n" for p, (d, _) in sorted(files.items()))
     control_tar = tar_gz({
         "control": (control.encode(), 0o644),
@@ -162,9 +176,9 @@ Description: Desktop manager for GitHub Actions self-hosted runners
         "postinst": (POSTINST.encode(), 0o755),
         "prerm": (PRERM.encode(), 0o755),
         "postrm": (POSTRM.encode(), 0o755),
-    }, add_dirs=False)
-    data_tar = tar_gz(files, add_dirs=True)
-    deb = ar_archive([("debian-binary", b"2.0\n"), ("control.tar.gz", control_tar), ("data.tar.gz", data_tar)])
+    }, add_dirs=False, mtime=mtime)
+    data_tar = tar_gz(files, add_dirs=True, mtime=mtime)
+    deb = ar_archive([("debian-binary", b"2.0\n"), ("control.tar.gz", control_tar), ("data.tar.gz", data_tar)], mtime=mtime)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     target = out / f"{PKG}_{version}_all.deb"
