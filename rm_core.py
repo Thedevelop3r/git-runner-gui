@@ -59,10 +59,20 @@ JOB_RESULT_RE = re.compile(r"Job result after all job steps finish: (\w+)")
 RUNNING_JOB_RE = re.compile(r"Running job: (.+?)\s*$")
 JOB_DONE_RE = re.compile(r"Job (.+?) completed with result: (\w+)")
 RUNLOG_RE = re.compile(
-    r"Running job: (?P<run>.+?)\s*$|Job (?P<done>.+?) completed with result: (?P<res>\w+)", re.M
+    r"WRITE LINE.*?(?:Running job: (?P<run>.+?)\s*$|Job (?P<done>.+?) completed with result: (?P<res>\w+))", re.M
 )
 META_KEYS = ("repository", "workflow", "run_id", "run_number", "run_attempt", "ref_name", "event_name", "actor", "sha")
-META_RE = re.compile(r'"k": "(' + "|".join(META_KEYS) + r')",\s*"v": "([^"]*)"')
+_META_KEY_RE = re.compile(r'"k":\s*"(' + "|".join(META_KEYS) + r')"')
+_META_VAL_RE = re.compile(r'"v":\s*"((?:[^"\\]|\\.)*)"')
+META_RE = re.compile(r'"k":\s*"(' + "|".join(META_KEYS) + r')",\s*"v":\s*"((?:[^"\\]|\\.)*)"')
+_STEP_TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
+
+
+def _unescape_json_str(s: str) -> str:
+    try:
+        return json.loads(f'"{s}"')
+    except ValueError:
+        return s
 
 
 # ==============================================================================
@@ -295,17 +305,20 @@ def gh_set_labels(url: str, runner_id: int, labels: list[str]) -> list[str]:
     return [l["name"] for l in res.get("labels", [])]
 
 
+_cache_lock = threading.Lock()
 _latest_cache: dict = {}
 
 
 def latest_runner_version() -> str:
-    if "v" in _latest_cache and time.time() - _latest_cache["t"] < 3600:
-        return _latest_cache["v"]
+    with _cache_lock:
+        if "v" in _latest_cache and time.time() - _latest_cache["t"] < 3600:
+            return _latest_cache["v"]
     req = urllib.request.Request("https://api.github.com/repos/actions/runner/releases/latest",
                                  headers={"User-Agent": "runner-manager", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=20) as r:
         v = json.load(r).get("tag_name", "").lstrip("v")
-    _latest_cache.update(v=v, t=time.time())
+    with _cache_lock:
+        _latest_cache.update(v=v, t=time.time())
     return v
 
 
@@ -392,9 +405,10 @@ def runner_version(root: Path) -> str:
     log_file = logs[-1] if logs else None
     log_mt = safe_mtime(log_file) if log_file else 0.0
     sig = (deps_mt, log_mt)
-    c = _version_cache.get(str(root))
-    if c and c[0] == sig:
-        return c[1]
+    with _cache_lock:
+        c = _version_cache.get(str(root))
+        if c and c[0] == sig:
+            return c[1]
     v = ""
     if deps_mt:
         try:
@@ -412,7 +426,8 @@ def runner_version(root: Path) -> str:
                 v = m.group(1)
         except OSError:
             pass
-    _version_cache[str(root)] = (sig, v)
+    with _cache_lock:
+        _version_cache[str(root)] = (sig, v)
     return v
 
 
@@ -522,7 +537,8 @@ class LogTailer(threading.Thread):
         self.root, self.out, self.gen = root, out, gen
         self.static_files = static_files
         self.stop_evt = threading.Event()
-        self.files: dict[Path, list] = {}  # path -> [offset, partial, src, skip_first_line]
+        self.files: dict[Path, list] = {}  # path -> [offset, partial, src, skip_first_line, last_read_t]
+        self.retired: set[Path] = set()
         self.seen_step = collections.deque(maxlen=4000)
         self.seen_step_set: set[int] = set()
 
@@ -560,8 +576,11 @@ class LogTailer(threading.Thread):
         first = True
         while not self.stop_evt.is_set():
             try:
-                for p in self._candidates():
-                    if p in self.files:
+                cands = self._candidates()
+                cand_set = set(cands)
+                now = time.monotonic()
+                for p in cands:
+                    if p in self.files or p in self.retired:
                         continue
                     src = self._src(p)
                     try:
@@ -570,17 +589,29 @@ class LogTailer(threading.Thread):
                         continue
                     if first and self.static_files is None:
                         # Backfill: recent runner history, the whole current worker log
-                        # (rebuilds job state); don't replay old step pages.
+                        # (rebuilds job state); skip old historical step pages and start
+                        # active ones at EOF.
+                        if src == "S" and time.time() - safe_mtime(p) > 300:
+                            self.retired.add(p)
+                            continue
                         off = {"R": max(0, size - 96 * 1024), "W": 0}.get(src, size)
                     else:
                         off = 0
-                    self.files[p] = [off, b"", src, off > 0]
+                    self.files[p] = [off, b"", src, off > 0, now]
                     self.emit("file", src, str(p), first)
                 for p in list(self.files):
                     if not p.exists():
                         del self.files[p]
                         continue
-                    self._read(p)
+                    self._read(p, flush_eof=(self.static_files is not None))
+                    st = self.files[p]
+                    if self.static_files is None:
+                        if st[2] in ("R", "W") and p not in cand_set:
+                            del self.files[p]
+                            self.retired.add(p)
+                        elif st[2] == "S" and (now - st[4]) > 120:
+                            del self.files[p]
+                            self.retired.add(p)
             except Exception as e:
                 self.emit("lines", "!", [f"[tailer error] {e}"])
             if first:
@@ -590,7 +621,25 @@ class LogTailer(threading.Thread):
                     return
             self.stop_evt.wait(self.POLL)
 
-    def _read(self, p: Path) -> None:
+    def _emit_parts(self, st: list, parts: list[bytes]) -> None:
+        lines = []
+        for raw in parts:
+            line = raw.decode("utf-8", "replace").rstrip("\r").lstrip("\ufeff")
+            if not line:
+                continue
+            if st[2] == "S" and _STEP_TS_RE.match(line):
+                h = hash(line)
+                if h in self.seen_step_set:
+                    continue
+                if len(self.seen_step) == self.seen_step.maxlen:
+                    self.seen_step_set.discard(self.seen_step[0])
+                self.seen_step.append(h)
+                self.seen_step_set.add(h)
+            lines.append(line)
+        if lines:
+            self.emit("lines", st[2], lines)
+
+    def _read(self, p: Path, flush_eof: bool = False) -> None:
         st = self.files[p]
         while True:
             try:
@@ -598,6 +647,9 @@ class LogTailer(threading.Thread):
                 if size < st[0]:
                     st[0], st[1] = 0, b""
                 if size == st[0]:
+                    if flush_eof and st[1]:
+                        tail, st[1] = st[1], b""
+                        self._emit_parts(st, [tail])
                     return
                 with open(p, "rb") as f:
                     f.seek(st[0])
@@ -605,27 +657,17 @@ class LogTailer(threading.Thread):
             except OSError:
                 return
             st[0] += len(data)
+            st[4] = time.monotonic()
             parts = (st[1] + data).split(b"\n")
             st[1] = parts.pop()
             if st[3]:
-                parts, st[3] = parts[1:], False
-            lines = []
-            for raw in parts:
-                line = raw.decode("utf-8", "replace").rstrip("\r").lstrip("\ufeff")
-                if not line:
-                    continue
-                if st[2] == "S":
-                    h = hash(line)
-                    if h in self.seen_step_set:
-                        continue
-                    if len(self.seen_step) == self.seen_step.maxlen:
-                        self.seen_step_set.discard(self.seen_step[0])
-                    self.seen_step.append(h)
-                    self.seen_step_set.add(h)
-                lines.append(line)
-            if lines:
-                self.emit("lines", st[2], lines)
+                if parts:
+                    parts, st[3] = parts[1:], False
+            self._emit_parts(st, parts)
             if st[0] >= size:
+                if flush_eof and st[1]:
+                    tail, st[1] = st[1], b""
+                    self._emit_parts(st, [tail])
                 return
 
 
@@ -642,6 +684,7 @@ class JobTracker:
         self.started: datetime | None = None
         self.ended: datetime | None = None
         self.meta: dict[str, str] = {}
+        self._pending_key: str | None = None
         self.changed = True
 
     @property
@@ -668,20 +711,22 @@ class JobTracker:
             self.started = ts
         if not m:
             if not self.job and (jm := JOB_NAME_RE.search(line)):
-                try:
-                    self.job = json.loads(f'"{jm.group(1)}"')
-                except ValueError:
-                    self.job = jm.group(1)
+                self.job = _unescape_json_str(jm.group(1))
                 self.changed = True
-            elif len(self.meta) < len(META_KEYS) and '"v"' in line and self._pending_key:
-                vm = re.search(r'"v": "([^"]*)"', line)
-                if vm and self._pending_key not in self.meta:
-                    self.meta[self._pending_key] = vm.group(1)
-                    self.changed = True
-                self._pending_key = None
-            else:
-                km = re.search(r'"k": "(' + "|".join(META_KEYS) + ')"', line)
-                self._pending_key = km.group(1) if km else None
+            elif len(self.meta) < len(META_KEYS):
+                if mm := META_RE.search(line):
+                    if mm.group(1) not in self.meta:
+                        self.meta[mm.group(1)] = _unescape_json_str(mm.group(2))
+                        self.changed = True
+                    self._pending_key = None
+                elif self._pending_key and (vm := _META_VAL_RE.search(line)):
+                    if self._pending_key not in self.meta:
+                        self.meta[self._pending_key] = _unescape_json_str(vm.group(1))
+                        self.changed = True
+                    self._pending_key = None
+                else:
+                    km = _META_KEY_RE.search(line)
+                    self._pending_key = km.group(1) if km else None
             return
         if sm := STEP_RE.search(msg):
             for s in self.steps:
@@ -695,8 +740,6 @@ class JobTracker:
             self.changed = True
         elif jr := JOB_RESULT_RE.search(msg):
             self._finish(jr.group(1), ts)
-
-    _pending_key: str | None = None
 
     def _finish(self, result: str, ts) -> None:
         self.result = result
@@ -750,7 +793,7 @@ class JobRecord:
 
     @property
     def duration_s(self) -> float:
-        return (self.end - self.start).total_seconds() if self.start and self.end else 0.0
+        return max(0.0, (self.end - self.start).total_seconds()) if self.start and self.end else 0.0
 
     @property
     def run_url(self) -> str:
@@ -758,63 +801,89 @@ class JobRecord:
 
 
 _history_cache: dict[str, tuple[tuple, JobRecord]] = {}
-_FIRST_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ)", re.M)
 
 
-def parse_worker_log(path: Path, runner: str) -> JobRecord | None:
+def parse_worker_log(path: Path, runner: str, is_active: bool = False) -> JobRecord | None:
     try:
         st = path.stat()
     except OSError:
         return None
-    sig = (st.st_size, st.st_mtime)
-    c = _history_cache.get(str(path))
-    if c and c[0] == sig:
-        return c[1]
+    sig = (st.st_size, st.st_mtime, is_active)
+    with _cache_lock:
+        c = _history_cache.get(str(path))
+        if c and c[0] == sig:
+            return c[1]
+    rec = JobRecord(path=path, runner=runner)
+    last_step: str | None = None
+    pending_key: str | None = None
+    last_ts: datetime | None = None
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.rstrip("\r\n")
+                m = TS_RE.match(line)
+                if m:
+                    ts = ts_to_dt(m.group(1))
+                    if ts:
+                        if rec.start is None:
+                            rec.start = ts
+                        last_ts = ts
+                    msg = m.group(4)
+                    if "Processing step: DisplayName=" in msg:
+                        if sm := STEP_RE.search(msg):
+                            last_step = sm.group(1)
+                            rec.steps += 1
+                    elif "current step result '" in msg and last_step:
+                        if (rm := STEP_RESULT_RE.search(msg)) and rm.group(1) == "Failed":
+                            rec.failed_steps.append(last_step)
+                    elif "Job result after all job steps finish:" in msg:
+                        if jr := JOB_RESULT_RE.search(msg):
+                            rec.result = jr.group(1)
+                    pending_key = None
+                else:
+                    if not rec.job and '"jobDisplayName"' in line:
+                        if jm := JOB_NAME_RE.search(line):
+                            rec.job = _unescape_json_str(jm.group(1))
+                    elif len(rec.meta) < len(META_KEYS):
+                        if mm := META_RE.search(line):
+                            rec.meta.setdefault(mm.group(1), _unescape_json_str(mm.group(2)))
+                            pending_key = None
+                        elif pending_key and (vm := _META_VAL_RE.search(line)):
+                            rec.meta.setdefault(pending_key, _unescape_json_str(vm.group(1)))
+                            pending_key = None
+                        else:
+                            km = _META_KEY_RE.search(line)
+                            pending_key = km.group(1) if km else None
     except OSError:
         return None
-    rec = JobRecord(path=path, runner=runner)
-    if m := _FIRST_TS.search(text):
-        rec.start = ts_to_dt(m.group(1))
-    tail = text[-4096:]
-    ends = _FIRST_TS.findall(tail)
-    rec.end = ts_to_dt(ends[-1]) if ends else rec.start
-    if jm := JOB_NAME_RE.search(text):
-        try:
-            rec.job = json.loads(f'"{jm.group(1)}"')
-        except ValueError:
-            rec.job = jm.group(1)
-    for k, v in META_RE.findall(text):
-        rec.meta.setdefault(k, v)
-    last_step = None
-    for line in text.splitlines():
-        if "Processing step: DisplayName=" in line:
-            if sm := STEP_RE.search(line):
-                last_step = sm.group(1)
-                rec.steps += 1
-        elif "current step result '" in line and last_step:
-            if (rm := STEP_RESULT_RE.search(line)) and rm.group(1) == "Failed":
-                rec.failed_steps.append(last_step)
-    if jr := JOB_RESULT_RE.search(text):
-        rec.result = jr.group(1)
-    elif time.time() - st.st_mtime < 300:
-        rec.result = "Running"
-    elif rec.job:
-        rec.result = "Abandoned"
-    else:
-        rec.result = "No job"
-    _history_cache[str(path)] = (sig, rec)
+    rec.end = last_ts or rec.start
+    if not rec.result:
+        if is_active or time.time() - st.st_mtime < 300:
+            rec.result = "Running"
+        elif rec.job:
+            rec.result = "Abandoned"
+        else:
+            rec.result = "No job"
+    with _cache_lock:
+        _history_cache[str(path)] = (sig, rec)
     return rec
 
 
 def load_history(runners: list[RunnerInfo]) -> list[JobRecord]:
     recs = []
+    seen_paths: set[str] = set()
     for r in runners:
-        for p in (r.root / "_diag").glob("Worker_*.log"):
-            rec = parse_worker_log(p, r.name)
+        worker_logs = sorted((r.root / "_diag").glob("Worker_*.log"), key=safe_mtime)
+        active_log = worker_logs[-1] if (worker_logs and r.worker_pids) else None
+        for p in worker_logs:
+            seen_paths.add(str(p))
+            rec = parse_worker_log(p, r.name, is_active=(p == active_log))
             if rec and rec.result != "No job":
                 recs.append(rec)
+    with _cache_lock:
+        for stale in list(_history_cache):
+            if stale not in seen_paths:
+                del _history_cache[stale]
     recs.sort(key=lambda x: x.start or datetime.min, reverse=True)
     return recs
 
