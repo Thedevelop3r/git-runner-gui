@@ -45,6 +45,7 @@ foreach ($f in @('runner_manager.py', 'rm_core.py', 'rm_platform.py', 'uninstall
 $Script = Join-Path $Dest 'runner_manager.py'
 $Icon   = Join-Path $Dest 'runner_manager.ico'
 & $python $Script --write-icon $Icon
+if ($LASTEXITCODE -ne 0) { throw "Failed to generate icon at $Icon" }
 Write-Host "Installed to: $Dest"
 
 # --- shortcuts ------------------------------------------------------------------
@@ -75,7 +76,9 @@ $un = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Dest\uninstall
 Set-ItemProperty $key -Name DisplayName     -Value $AppName
 Set-ItemProperty $key -Name DisplayIcon     -Value $Icon
 Set-ItemProperty $key -Name Publisher       -Value 'local'
-$ver = (& $python $Script --version) -replace '.*\s', ''
+$verOut = & $python $Script --version
+if ($LASTEXITCODE -ne 0) { throw "Failed to query application version" }
+$ver = ($verOut | Select-Object -First 1) -replace '.*\s', ''
 Set-ItemProperty $key -Name DisplayVersion  -Value $ver
 Set-ItemProperty $key -Name InstallLocation -Value $Dest
 Set-ItemProperty $key -Name UninstallString -Value $un

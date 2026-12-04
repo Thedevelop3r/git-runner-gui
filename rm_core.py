@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import collections
+import copy
 import glob
 import hashlib
 import json
@@ -15,8 +16,10 @@ import shutil
 import struct
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
@@ -31,9 +34,11 @@ APP_VERSION = "1.1.0"
 APP_DIR = Path(__file__).resolve().parent
 
 if IS_WIN:
-    CONFIG_PATH = APP_DIR / "runner_manager.json"
+    CONFIG_PATH = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "GitHubRunnerManager" / "config.json"
+    _LEGACY_WIN_CONFIG = APP_DIR / "runner_manager.json"
 else:
     CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "github-runner-manager" / "config.json"
+    _LEGACY_WIN_CONFIG = None
 
 DEFAULT_CONFIG = {
     "search_paths": PLATFORM.default_search_paths(),
@@ -54,30 +59,64 @@ JOB_RESULT_RE = re.compile(r"Job result after all job steps finish: (\w+)")
 RUNNING_JOB_RE = re.compile(r"Running job: (.+?)\s*$")
 JOB_DONE_RE = re.compile(r"Job (.+?) completed with result: (\w+)")
 RUNLOG_RE = re.compile(
-    r"Running job: (?P<run>.+?)\s*$|Job (?P<done>.+?) completed with result: (?P<res>\w+)", re.M
+    r"WRITE LINE.*?(?:Running job: (?P<run>.+?)\s*$|Job (?P<done>.+?) completed with result: (?P<res>\w+))", re.M
 )
 META_KEYS = ("repository", "workflow", "run_id", "run_number", "run_attempt", "ref_name", "event_name", "actor", "sha")
-META_RE = re.compile(r'"k": "(' + "|".join(META_KEYS) + r')",\s*"v": "([^"]*)"')
+_META_KEY_RE = re.compile(r'"k":\s*"(' + "|".join(META_KEYS) + r')"')
+_META_VAL_RE = re.compile(r'"v":\s*"((?:[^"\\]|\\.)*)"')
+META_RE = re.compile(r'"k":\s*"(' + "|".join(META_KEYS) + r')",\s*"v":\s*"((?:[^"\\]|\\.)*)"')
+_STEP_TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
+
+
+def _unescape_json_str(s: str) -> str:
+    try:
+        return json.loads(f'"{s}"')
+    except ValueError:
+        return s
 
 
 # ==============================================================================
 # Small helpers
 # ==============================================================================
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    src = CONFIG_PATH
+    migrated = False
+    if not src.exists() and _LEGACY_WIN_CONFIG and _LEGACY_WIN_CONFIG.is_file():
+        src = _LEGACY_WIN_CONFIG
+        migrated = True
     try:
-        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        loaded = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cfg.update(loaded)
     except (OSError, ValueError):
-        pass
+        migrated = False
+    if migrated:
+        save_config(cfg)
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict) -> bool:
+    tmp_path = None
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(CONFIG_PATH.parent),
+            prefix=".config_", suffix=".tmp", delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_PATH)
+        return True
     except OSError:
-        pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
 
 
 def safe_mtime(p: Path) -> float:
@@ -151,10 +190,21 @@ def dir_size(p: Path, stop: threading.Event | None = None) -> int:
     return total
 
 
+_GH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
 def parse_github_url(url: str) -> tuple[str, str | None] | None:
     """https://github.com/owner[/repo] -> (owner, repo|None)."""
-    m = re.match(r"https?://github\.com/([^/\s]+)(?:/([^/\s]+?))?(?:\.git)?/?$", (url or "").strip())
-    return (m.group(1), m.group(2)) if m else None
+    m = re.match(r"^https?://github\.com/([^/\s?#]+)(?:/([^/\s?#]+?))?(?:\.git)?/?$", (url or "").strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    if owner in (".", "..") or not _GH_SEG_RE.match(owner):
+        return None
+    if repo is not None and (repo in (".", "..") or not _GH_SEG_RE.match(repo)):
+        return None
+    return (owner, repo)
 
 
 def api_base(url: str) -> str | None:
@@ -170,7 +220,14 @@ def runners_page_url(url: str) -> str:
         return f"https://github.com/{p[0]}/{p[1]}/settings/actions/runners"
     if p:
         return f"https://github.com/organizations/{p[0]}/settings/actions/runners"
-    return url
+    return ""
+
+
+def _build_run_url(meta: dict[str, str]) -> str:
+    repo, run_id = str(meta.get("repository") or ""), str(meta.get("run_id") or "")
+    if repo and run_id.isdigit() and _REPO_RE.match(repo) and ".." not in repo.split("/"):
+        return f"https://github.com/{repo}/actions/runs/{run_id}"
+    return ""
 
 
 def read_env_file(root: Path) -> list[str]:
@@ -196,6 +253,8 @@ def gh(args: list[str], stdin: str | None = None, timeout: int = 60) -> str:
 
 
 def gh_json(path: str, method: str = "GET", body: dict | None = None):
+    if not path or path.startswith("-"):
+        raise ValueError(f"Invalid GitHub API path: {path!r}")
     args = ["api", "-X", method, path, "-H", "Accept: application/vnd.github+json"]
     if body is not None:
         args += ["--input", "-"]
@@ -205,41 +264,61 @@ def gh_json(path: str, method: str = "GET", body: dict | None = None):
 
 def gh_token(url: str, kind: str) -> str:
     """kind = 'registration-token' or 'remove-token'."""
+    if kind not in ("registration-token", "remove-token"):
+        raise ValueError(f"Unsupported token kind: {kind!r}")
     base = api_base(url)
     if not base:
         raise RuntimeError("Only github.com repository/organization URLs are supported.")
-    return gh_json(f"{base}/actions/runners/{kind}", "POST")["token"]
+    res = gh_json(f"{base}/actions/runners/{kind}", "POST") or {}
+    if "token" not in res:
+        raise RuntimeError("GitHub API did not return a token.")
+    return res["token"]
 
 
 def gh_runners(url: str) -> list[dict]:
     base = api_base(url)
-    return gh_json(f"{base}/actions/runners?per_page=100").get("runners", []) if base else []
+    if not base:
+        return []
+    runners: list[dict] = []
+    for page in range(1, 51):
+        res = gh_json(f"{base}/actions/runners?per_page=100&page={page}") or {}
+        batch = res.get("runners", [])
+        runners.extend(batch)
+        if len(batch) < 100:
+            break
+    return runners
 
 
 def gh_runs(repo_url: str, limit: int = 30) -> list[dict]:
     p = parse_github_url(repo_url)
     if not p or not p[1]:
         return []
-    return gh_json(f"repos/{p[0]}/{p[1]}/actions/runs?per_page={limit}").get("workflow_runs", [])
+    res = gh_json(f"repos/{p[0]}/{p[1]}/actions/runs?per_page={int(limit)}") or {}
+    return res.get("workflow_runs", [])
 
 
 def gh_set_labels(url: str, runner_id: int, labels: list[str]) -> list[str]:
     base = api_base(url)
-    res = gh_json(f"{base}/actions/runners/{runner_id}/labels", "PUT", {"labels": labels})
+    if not base:
+        raise RuntimeError("Only github.com repository/organization URLs are supported.")
+    res = gh_json(f"{base}/actions/runners/{int(runner_id)}/labels", "PUT", {"labels": labels}) or {}
     return [l["name"] for l in res.get("labels", [])]
 
 
+_cache_lock = threading.Lock()
 _latest_cache: dict = {}
 
 
 def latest_runner_version() -> str:
-    if "v" in _latest_cache and time.time() - _latest_cache["t"] < 3600:
-        return _latest_cache["v"]
+    with _cache_lock:
+        if "v" in _latest_cache and time.time() - _latest_cache["t"] < 3600:
+            return _latest_cache["v"]
     req = urllib.request.Request("https://api.github.com/repos/actions/runner/releases/latest",
                                  headers={"User-Agent": "runner-manager", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=20) as r:
         v = json.load(r).get("tag_name", "").lstrip("v")
-    _latest_cache.update(v=v, t=time.time())
+    with _cache_lock:
+        _latest_cache.update(v=v, t=time.time())
     return v
 
 
@@ -313,17 +392,42 @@ def _norm(p: Path) -> str:
     return str(p).lower() if IS_WIN else str(p)
 
 
-_version_cache: dict[str, tuple[float, str]] = {}
+_version_cache: dict[str, tuple[tuple[float, float], str]] = {}
+_DEPS_VER_RE = re.compile(r'"Runner\.Listener/(\d+\.\d+\.\d+)"')
+_LOG_VER_RE = re.compile(r"(?:Runner version|Version):\s*(\d+\.\d+\.\d+)")
 
 
 def runner_version(root: Path) -> str:
-    exe = root / "bin" / ("Runner.Listener.exe" if IS_WIN else "Runner.Listener")
-    mt = safe_mtime(exe)
-    c = _version_cache.get(str(root))
-    if c and c[0] == mt:
-        return c[1]
-    v = PLATFORM.runner_version(exe) if mt else ""
-    _version_cache[str(root)] = (mt, v)
+    """Read runner version statically without executing untrusted binaries."""
+    deps = root / "bin" / "Runner.Listener.deps.json"
+    deps_mt = safe_mtime(deps)
+    logs = sorted((root / "_diag").glob("Runner_*.log"), key=safe_mtime)
+    log_file = logs[-1] if logs else None
+    log_mt = safe_mtime(log_file) if log_file else 0.0
+    sig = (deps_mt, log_mt)
+    with _cache_lock:
+        c = _version_cache.get(str(root))
+        if c and c[0] == sig:
+            return c[1]
+    v = ""
+    if deps_mt:
+        try:
+            m = _DEPS_VER_RE.search(deps.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                v = m.group(1)
+        except OSError:
+            pass
+    if not v and log_file and log_mt:
+        try:
+            with open(log_file, "rb") as f:
+                head = f.read(8192).decode("utf-8", "replace")
+            m = _LOG_VER_RE.search(head)
+            if m:
+                v = m.group(1)
+        except OSError:
+            pass
+    with _cache_lock:
+        _version_cache[str(root)] = (sig, v)
     return v
 
 
@@ -362,6 +466,20 @@ def discover(cfg: dict) -> list[RunnerInfo]:
     services = info_sys.get("services", [])
     listeners = info_sys.get("listeners", [])
     workers = info_sys.get("workers", [])
+    ppids = info_sys.get("ppids", {})
+
+    def is_descendant(pid: int, ancestor_pid: int) -> bool:
+        cur, hops = pid, 0
+        while cur and hops < 16:
+            if cur == ancestor_pid:
+                return True
+            nxt = ppids.get(cur)
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+            hops += 1
+        return False
+
     svc_by_root: dict[str, dict] = {}
     svc_by_name: dict[str, dict] = {}
     for s in services:
@@ -394,7 +512,7 @@ def discover(cfg: dict) -> list[RunnerInfo]:
         for lp in listeners:
             if lp.get("root") and _norm(Path(lp["root"])) == key:
                 info.listener_pid = lp["pid"]
-            elif svc and svc.get("pid") and lp.get("ppid") == svc["pid"]:
+            elif svc and svc.get("pid") and (lp.get("ppid") == svc["pid"] or is_descendant(lp["pid"], svc["pid"])):
                 info.listener_pid = lp["pid"]
         if info.listener_pid:
             info.worker_pids = [w["pid"] for w in workers if w.get("ppid") == info.listener_pid]
@@ -419,7 +537,8 @@ class LogTailer(threading.Thread):
         self.root, self.out, self.gen = root, out, gen
         self.static_files = static_files
         self.stop_evt = threading.Event()
-        self.files: dict[Path, list] = {}  # path -> [offset, partial, src, skip_first_line]
+        self.files: dict[Path, list] = {}  # path -> [offset, partial, src, skip_first_line, last_read_t]
+        self.retired: set[Path] = set()
         self.seen_step = collections.deque(maxlen=4000)
         self.seen_step_set: set[int] = set()
 
@@ -457,8 +576,11 @@ class LogTailer(threading.Thread):
         first = True
         while not self.stop_evt.is_set():
             try:
-                for p in self._candidates():
-                    if p in self.files:
+                cands = self._candidates()
+                cand_set = set(cands)
+                now = time.monotonic()
+                for p in cands:
+                    if p in self.files or p in self.retired:
                         continue
                     src = self._src(p)
                     try:
@@ -467,17 +589,29 @@ class LogTailer(threading.Thread):
                         continue
                     if first and self.static_files is None:
                         # Backfill: recent runner history, the whole current worker log
-                        # (rebuilds job state); don't replay old step pages.
+                        # (rebuilds job state); skip old historical step pages and start
+                        # active ones at EOF.
+                        if src == "S" and time.time() - safe_mtime(p) > 300:
+                            self.retired.add(p)
+                            continue
                         off = {"R": max(0, size - 96 * 1024), "W": 0}.get(src, size)
                     else:
                         off = 0
-                    self.files[p] = [off, b"", src, off > 0]
+                    self.files[p] = [off, b"", src, off > 0, now]
                     self.emit("file", src, str(p), first)
                 for p in list(self.files):
                     if not p.exists():
                         del self.files[p]
                         continue
-                    self._read(p)
+                    self._read(p, flush_eof=(self.static_files is not None))
+                    st = self.files[p]
+                    if self.static_files is None:
+                        if st[2] in ("R", "W") and p not in cand_set:
+                            del self.files[p]
+                            self.retired.add(p)
+                        elif st[2] == "S" and (now - st[4]) > 120:
+                            del self.files[p]
+                            self.retired.add(p)
             except Exception as e:
                 self.emit("lines", "!", [f"[tailer error] {e}"])
             if first:
@@ -487,7 +621,25 @@ class LogTailer(threading.Thread):
                     return
             self.stop_evt.wait(self.POLL)
 
-    def _read(self, p: Path) -> None:
+    def _emit_parts(self, st: list, parts: list[bytes]) -> None:
+        lines = []
+        for raw in parts:
+            line = raw.decode("utf-8", "replace").rstrip("\r").lstrip("\ufeff")
+            if not line:
+                continue
+            if st[2] == "S" and _STEP_TS_RE.match(line):
+                h = hash(line)
+                if h in self.seen_step_set:
+                    continue
+                if len(self.seen_step) == self.seen_step.maxlen:
+                    self.seen_step_set.discard(self.seen_step[0])
+                self.seen_step.append(h)
+                self.seen_step_set.add(h)
+            lines.append(line)
+        if lines:
+            self.emit("lines", st[2], lines)
+
+    def _read(self, p: Path, flush_eof: bool = False) -> None:
         st = self.files[p]
         while True:
             try:
@@ -495,6 +647,9 @@ class LogTailer(threading.Thread):
                 if size < st[0]:
                     st[0], st[1] = 0, b""
                 if size == st[0]:
+                    if flush_eof and st[1]:
+                        tail, st[1] = st[1], b""
+                        self._emit_parts(st, [tail])
                     return
                 with open(p, "rb") as f:
                     f.seek(st[0])
@@ -502,27 +657,17 @@ class LogTailer(threading.Thread):
             except OSError:
                 return
             st[0] += len(data)
+            st[4] = time.monotonic()
             parts = (st[1] + data).split(b"\n")
             st[1] = parts.pop()
             if st[3]:
-                parts, st[3] = parts[1:], False
-            lines = []
-            for raw in parts:
-                line = raw.decode("utf-8", "replace").rstrip("\r").lstrip("\ufeff")
-                if not line:
-                    continue
-                if st[2] == "S":
-                    h = hash(line)
-                    if h in self.seen_step_set:
-                        continue
-                    if len(self.seen_step) == self.seen_step.maxlen:
-                        self.seen_step_set.discard(self.seen_step[0])
-                    self.seen_step.append(h)
-                    self.seen_step_set.add(h)
-                lines.append(line)
-            if lines:
-                self.emit("lines", st[2], lines)
+                if parts:
+                    parts, st[3] = parts[1:], False
+            self._emit_parts(st, parts)
             if st[0] >= size:
+                if flush_eof and st[1]:
+                    tail, st[1] = st[1], b""
+                    self._emit_parts(st, [tail])
                 return
 
 
@@ -539,13 +684,12 @@ class JobTracker:
         self.started: datetime | None = None
         self.ended: datetime | None = None
         self.meta: dict[str, str] = {}
+        self._pending_key: str | None = None
         self.changed = True
 
     @property
     def run_url(self) -> str:
-        if self.meta.get("repository") and self.meta.get("run_id"):
-            return f"https://github.com/{self.meta['repository']}/actions/runs/{self.meta['run_id']}"
-        return ""
+        return _build_run_url(self.meta)
 
     def feed(self, src: str, line: str, live: bool) -> None:
         m = TS_RE.match(line)
@@ -567,20 +711,22 @@ class JobTracker:
             self.started = ts
         if not m:
             if not self.job and (jm := JOB_NAME_RE.search(line)):
-                try:
-                    self.job = json.loads(f'"{jm.group(1)}"')
-                except ValueError:
-                    self.job = jm.group(1)
+                self.job = _unescape_json_str(jm.group(1))
                 self.changed = True
-            elif len(self.meta) < len(META_KEYS) and '"v"' in line and self._pending_key:
-                vm = re.search(r'"v": "([^"]*)"', line)
-                if vm and self._pending_key not in self.meta:
-                    self.meta[self._pending_key] = vm.group(1)
-                    self.changed = True
-                self._pending_key = None
-            else:
-                km = re.search(r'"k": "(' + "|".join(META_KEYS) + ')"', line)
-                self._pending_key = km.group(1) if km else None
+            elif len(self.meta) < len(META_KEYS):
+                if mm := META_RE.search(line):
+                    if mm.group(1) not in self.meta:
+                        self.meta[mm.group(1)] = _unescape_json_str(mm.group(2))
+                        self.changed = True
+                    self._pending_key = None
+                elif self._pending_key and (vm := _META_VAL_RE.search(line)):
+                    if self._pending_key not in self.meta:
+                        self.meta[self._pending_key] = _unescape_json_str(vm.group(1))
+                        self.changed = True
+                    self._pending_key = None
+                else:
+                    km = _META_KEY_RE.search(line)
+                    self._pending_key = km.group(1) if km else None
             return
         if sm := STEP_RE.search(msg):
             for s in self.steps:
@@ -594,8 +740,6 @@ class JobTracker:
             self.changed = True
         elif jr := JOB_RESULT_RE.search(msg):
             self._finish(jr.group(1), ts)
-
-    _pending_key: str | None = None
 
     def _finish(self, result: str, ts) -> None:
         self.result = result
@@ -649,73 +793,97 @@ class JobRecord:
 
     @property
     def duration_s(self) -> float:
-        return (self.end - self.start).total_seconds() if self.start and self.end else 0.0
+        return max(0.0, (self.end - self.start).total_seconds()) if self.start and self.end else 0.0
 
     @property
     def run_url(self) -> str:
-        if self.meta.get("repository") and self.meta.get("run_id"):
-            return f"https://github.com/{self.meta['repository']}/actions/runs/{self.meta['run_id']}"
-        return ""
+        return _build_run_url(self.meta)
 
 
 _history_cache: dict[str, tuple[tuple, JobRecord]] = {}
-_FIRST_TS = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ)", re.M)
 
 
-def parse_worker_log(path: Path, runner: str) -> JobRecord | None:
+def parse_worker_log(path: Path, runner: str, is_active: bool = False) -> JobRecord | None:
     try:
         st = path.stat()
     except OSError:
         return None
-    sig = (st.st_size, st.st_mtime)
-    c = _history_cache.get(str(path))
-    if c and c[0] == sig:
-        return c[1]
+    sig = (st.st_size, st.st_mtime, is_active)
+    with _cache_lock:
+        c = _history_cache.get(str(path))
+        if c and c[0] == sig:
+            return c[1]
+    rec = JobRecord(path=path, runner=runner)
+    last_step: str | None = None
+    pending_key: str | None = None
+    last_ts: datetime | None = None
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.rstrip("\r\n")
+                m = TS_RE.match(line)
+                if m:
+                    ts = ts_to_dt(m.group(1))
+                    if ts:
+                        if rec.start is None:
+                            rec.start = ts
+                        last_ts = ts
+                    msg = m.group(4)
+                    if "Processing step: DisplayName=" in msg:
+                        if sm := STEP_RE.search(msg):
+                            last_step = sm.group(1)
+                            rec.steps += 1
+                    elif "current step result '" in msg and last_step:
+                        if (rm := STEP_RESULT_RE.search(msg)) and rm.group(1) == "Failed":
+                            rec.failed_steps.append(last_step)
+                    elif "Job result after all job steps finish:" in msg:
+                        if jr := JOB_RESULT_RE.search(msg):
+                            rec.result = jr.group(1)
+                    pending_key = None
+                else:
+                    if not rec.job and '"jobDisplayName"' in line:
+                        if jm := JOB_NAME_RE.search(line):
+                            rec.job = _unescape_json_str(jm.group(1))
+                    elif len(rec.meta) < len(META_KEYS):
+                        if mm := META_RE.search(line):
+                            rec.meta.setdefault(mm.group(1), _unescape_json_str(mm.group(2)))
+                            pending_key = None
+                        elif pending_key and (vm := _META_VAL_RE.search(line)):
+                            rec.meta.setdefault(pending_key, _unescape_json_str(vm.group(1)))
+                            pending_key = None
+                        else:
+                            km = _META_KEY_RE.search(line)
+                            pending_key = km.group(1) if km else None
     except OSError:
         return None
-    rec = JobRecord(path=path, runner=runner)
-    if m := _FIRST_TS.search(text):
-        rec.start = ts_to_dt(m.group(1))
-    tail = text[-4096:]
-    ends = _FIRST_TS.findall(tail)
-    rec.end = ts_to_dt(ends[-1]) if ends else rec.start
-    if jm := JOB_NAME_RE.search(text):
-        try:
-            rec.job = json.loads(f'"{jm.group(1)}"')
-        except ValueError:
-            rec.job = jm.group(1)
-    for k, v in META_RE.findall(text):
-        rec.meta.setdefault(k, v)
-    last_step = None
-    for line in text.splitlines():
-        if "Processing step: DisplayName=" in line:
-            if sm := STEP_RE.search(line):
-                last_step = sm.group(1)
-                rec.steps += 1
-        elif "current step result '" in line and last_step:
-            if (rm := STEP_RESULT_RE.search(line)) and rm.group(1) == "Failed":
-                rec.failed_steps.append(last_step)
-    if jr := JOB_RESULT_RE.search(text):
-        rec.result = jr.group(1)
-    elif time.time() - st.st_mtime < 300:
-        rec.result = "Running"
-    elif rec.job:
-        rec.result = "Abandoned"
-    else:
-        rec.result = "No job"
-    _history_cache[str(path)] = (sig, rec)
+    rec.end = last_ts or rec.start
+    if not rec.result:
+        if is_active or time.time() - st.st_mtime < 300:
+            rec.result = "Running"
+        elif rec.job:
+            rec.result = "Abandoned"
+        else:
+            rec.result = "No job"
+    with _cache_lock:
+        _history_cache[str(path)] = (sig, rec)
     return rec
 
 
 def load_history(runners: list[RunnerInfo]) -> list[JobRecord]:
     recs = []
+    seen_paths: set[str] = set()
     for r in runners:
-        for p in (r.root / "_diag").glob("Worker_*.log"):
-            rec = parse_worker_log(p, r.name)
+        worker_logs = sorted((r.root / "_diag").glob("Worker_*.log"), key=safe_mtime)
+        active_log = worker_logs[-1] if (worker_logs and r.worker_pids) else None
+        for p in worker_logs:
+            seen_paths.add(str(p))
+            rec = parse_worker_log(p, r.name, is_active=(p == active_log))
             if rec and rec.result != "No job":
                 recs.append(rec)
+    with _cache_lock:
+        for stale in list(_history_cache):
+            if stale not in seen_paths:
+                del _history_cache[stale]
     recs.sort(key=lambda x: x.start or datetime.min, reverse=True)
     return recs
 
@@ -732,6 +900,64 @@ def runner_arch() -> str:
     return "x64"
 
 
+def _is_within_dir(base: Path, target: Path) -> bool:
+    try:
+        base_r = str(base.resolve())
+        target_r = str(target.resolve())
+        return os.path.commonpath([base_r, target_r]) == base_r
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_download_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    allowed = host == "github.com" or host.endswith(".github.com") or host.endswith(".githubusercontent.com")
+    if parsed.scheme != "https" or not allowed:
+        raise RuntimeError(f"Refusing to download runner from untrusted URL: {url}")
+
+
+def _safe_extract_zip(archive: Path, dest: Path) -> None:
+    dest_r = dest.resolve()
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            name = info.filename
+            if name.startswith(("/", "\\")) or Path(name).is_absolute():
+                raise RuntimeError(f"Unsafe absolute path in zip archive: {name}")
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise RuntimeError(f"Refusing symlink entry in zip archive: {name}")
+            if not _is_within_dir(dest_r, dest_r / name):
+                raise RuntimeError(f"Path traversal detected in zip archive: {name}")
+        z.extractall(dest_r)
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> None:
+    dest_r = dest.resolve()
+    with tarfile.open(archive) as t:
+        for m in t.getmembers():
+            if m.isdev() or m.isfifo():
+                raise RuntimeError(f"Refusing special file in tar archive: {m.name}")
+            if m.name.startswith(("/", "\\")) or Path(m.name).is_absolute():
+                raise RuntimeError(f"Unsafe absolute path in tar archive: {m.name}")
+            target = dest_r / m.name
+            if not _is_within_dir(dest_r, target):
+                raise RuntimeError(f"Path traversal detected in tar archive: {m.name}")
+            if m.issym():
+                link_target = Path(m.linkname)
+                resolved_link = link_target if link_target.is_absolute() else (target.parent / link_target)
+                if not _is_within_dir(dest_r, resolved_link):
+                    raise RuntimeError(f"Escaping symlink in tar archive: {m.name} -> {m.linkname}")
+            elif m.islnk():
+                link_target = Path(m.linkname)
+                resolved_link = link_target if link_target.is_absolute() else (dest_r / link_target)
+                if not _is_within_dir(dest_r, resolved_link):
+                    raise RuntimeError(f"Escaping hardlink in tar archive: {m.name} -> {m.linkname}")
+        if hasattr(tarfile, "tar_filter"):
+            t.extractall(dest_r, filter="tar")
+        else:
+            t.extractall(dest_r)
+
+
 def download_runner(dest: Path, log) -> None:
     osname = "win" if IS_WIN else ("osx" if platform.system() == "Darwin" else "linux")
     arch = runner_arch()
@@ -745,37 +971,37 @@ def download_runner(dest: Path, log) -> None:
     asset = next((a for a in rel.get("assets", []) if pat.fullmatch(a["name"])), None)
     if not asset:
         raise RuntimeError(f"No {osname}-{arch} asset in release {rel.get('tag_name')}")
-    sha = re.search(rf"<!-- BEGIN SHA {osname}-{arch} -->([0-9a-f]{{64}})<!-- END SHA {osname}-{arch} -->",
-                    rel.get("body") or "")
+    sha = re.search(rf"<!-- BEGIN SHA {osname}-{arch} -->\s*([0-9a-f]{{64}})\s*<!-- END SHA {osname}-{arch} -->",
+                    rel.get("body") or "", re.I)
+    if not sha:
+        raise RuntimeError(f"No published SHA-256 checksum for {osname}-{arch} in release {rel.get('tag_name')}")
+    dl_url = asset["browser_download_url"]
+    _validate_download_url(dl_url)
     archive = dest / asset["name"]
     log(f"Downloading {asset['name']} ({asset['size'] / 1e6:.1f} MB)...")
-    h = hashlib.sha256()
-    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "runner-manager"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(archive, "wb") as f:
-        total, done, last_pct = asset["size"], 0, -10
-        while chunk := r.read(1024 * 256):
-            f.write(chunk)
-            h.update(chunk)
-            done += len(chunk)
-            pct = int(done * 100 / total) if total else 0
-            if pct >= last_pct + 10:
-                log(f"  {pct}%")
-                last_pct = pct
-    if sha and h.hexdigest() != sha.group(1):
+    try:
+        h = hashlib.sha256()
+        req = urllib.request.Request(dl_url, headers={"User-Agent": "runner-manager"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(archive, "wb") as f:
+            total, done, last_pct = asset["size"], 0, -10
+            while chunk := r.read(1024 * 256):
+                f.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                pct = int(done * 100 / total) if total else 0
+                if pct >= last_pct + 10:
+                    log(f"  {pct}%")
+                    last_pct = pct
+        if h.hexdigest().lower() != sha.group(1).lower():
+            raise RuntimeError("SHA-256 checksum mismatch - download discarded")
+        log("Checksum OK.")
+        log("Extracting...")
+        if ext == "zip":
+            _safe_extract_zip(archive, dest)
+        else:
+            _safe_extract_tar(archive, dest)
+    finally:
         archive.unlink(missing_ok=True)
-        raise RuntimeError("SHA-256 checksum mismatch - download discarded")
-    log("Checksum OK." if sha else "No published checksum found; skipping verification.")
-    log("Extracting...")
-    if ext == "zip":
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(dest)
-    else:
-        with tarfile.open(archive) as t:
-            if hasattr(tarfile, "data_filter"):
-                t.extractall(dest, filter="tar")
-            else:
-                t.extractall(dest)
-    archive.unlink(missing_ok=True)
     log("Runner package ready.")
     if not IS_WIN:
         log("Tip: if the runner fails to start, install its dependencies once with "

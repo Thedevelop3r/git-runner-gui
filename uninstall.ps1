@@ -11,5 +11,8 @@ Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) "$AppName.lnk"
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk") -Force
 Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$AppId" -Recurse -Force
 # The script may be running from inside $Dest, so delete it after this process exits.
-Start-Process cmd.exe -WindowStyle Hidden -ArgumentList '/c', "timeout /t 2 >nul & rmdir /s /q `"$Dest`""
-Write-Host "$AppName uninstalled. (Runners were not modified.)"
+$escaped = $Dest.Replace("'", "''")
+$cleanup = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$escaped' -Recurse -Force -ErrorAction SilentlyContinue"
+$enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup))
+Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $enc
+Write-Host "$AppName uninstalled. (Runners and settings in %APPDATA%\GitHubRunnerManager were kept.)"

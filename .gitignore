@@ -1,1 +1,6 @@
-dist
+dist/
+.vs/
+__pycache__/
+*.py[cod]
+runner_manager.json
+runner_manager.ico

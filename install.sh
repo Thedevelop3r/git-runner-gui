@@ -34,19 +34,18 @@ for n in 32 48 64 128 256; do
     python3 "$DEST/runner_manager.py" --write-png "$n" "$DATA/icons/hicolor/${n}x${n}/apps/$PKG.png"
 done
 
-cat > "$BIN/$PKG" <<EOF
-#!/bin/sh
-exec python3 "$DEST/runner_manager.py" "\$@"
-EOF
+ESCAPED_APP=$(printf '%s' "$DEST/runner_manager.py" | sed "s/'/'\\\\''/g")
+printf '#!/bin/sh\nexec python3 '\''%s'\'' "$@"\n' "$ESCAPED_APP" > "$BIN/$PKG"
 chmod +x "$BIN/$PKG"
 
+ESCAPED_EXEC=$(printf '%s' "$BIN/$PKG" | sed 's/\\/\\\\/g; s/"/\\"/g')
 cat > "$DATA/applications/$PKG.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=GitHub Runner Manager
 GenericName=Self-hosted Runner Manager
 Comment=Manage GitHub Actions self-hosted runners
-Exec=$BIN/$PKG
+Exec="$ESCAPED_EXEC"
 Icon=$PKG
 Terminal=false
 Categories=Development;
