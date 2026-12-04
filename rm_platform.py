@@ -28,6 +28,16 @@ def ps_quote(s) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 
 
+def is_reparse_or_symlink(p: Path) -> bool:
+    try:
+        if p.is_symlink():
+            return True
+        st = os.lstat(p)
+        return bool(getattr(st, "st_file_attributes", 0) & 0x0400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return False
+
+
 def stream_process(cmd: list[str], cwd: Path, log, secret: str = "", env: dict | None = None) -> int:
     """Run a command, streaming its output lines to log(); returns the exit code."""
     p = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -109,10 +119,17 @@ class BasePlatform:
 
     def clean_dir_contents(self, path: Path) -> None:
         """Delete everything inside path (keep path itself); elevate if needed."""
+        if is_reparse_or_symlink(path):
+            raise RuntimeError(f"Refusing to clean symlink/reparse point: {path}")
         errors = []
         for child in list(path.iterdir()):
             try:
-                if child.is_dir() and not child.is_symlink():
+                if is_reparse_or_symlink(child):
+                    try:
+                        child.unlink()
+                    except OSError:
+                        os.rmdir(child)
+                elif child.is_dir():
                     shutil.rmtree(child)
                 else:
                     child.unlink()
@@ -122,28 +139,41 @@ class BasePlatform:
             self._elevated_clean(path)
 
     def delete_files_older(self, path: Path, days: int, keep: set[Path]) -> tuple[int, int]:
+        if is_reparse_or_symlink(path):
+            raise RuntimeError(f"Refusing to traverse symlink/reparse point: {path}")
+        keep_norm = {str(k.resolve()).lower() if IS_WIN else str(k.resolve()) for k in keep}
         cutoff = time.time() - days * 86400
         n = freed = 0
         denied = False
-        for p in path.rglob("*"):
-            try:
-                if p.is_file() and p not in keep and p.stat().st_mtime < cutoff:
-                    size = p.stat().st_size
-                    p.unlink()
-                    n += 1
-                    freed += size
-            except PermissionError:
-                denied = True
-            except OSError:
-                pass
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not is_reparse_or_symlink(Path(dirpath) / d)]
+            for name in filenames:
+                p = Path(dirpath) / name
+                if is_reparse_or_symlink(p):
+                    continue
+                try:
+                    key = str(p.resolve()).lower() if IS_WIN else str(p.resolve())
+                    if key in keep_norm:
+                        continue
+                    st = p.lstat()
+                    if st.st_mtime < cutoff:
+                        p.unlink()
+                        n += 1
+                        freed += st.st_size
+                except PermissionError:
+                    denied = True
+                except OSError:
+                    pass
         if denied:
-            self._elevated_delete_older(path, days)
+            en, ef = self._elevated_delete_older(path, days, keep)
+            n += en
+            freed += ef
         return n, freed
 
     def _elevated_clean(self, path: Path) -> None:
         raise NotImplementedError
 
-    def _elevated_delete_older(self, path: Path, days: int) -> None:
+    def _elevated_delete_older(self, path: Path, days: int, keep: set[Path]) -> tuple[int, int]:
         raise NotImplementedError
 
 
@@ -384,15 +414,40 @@ $p = @(Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe' OR Name
         return stream_process([str(exe), *full_args], root, log, token)
 
     def _elevated_clean(self, path: Path) -> None:
-        code, text = self.run_elevated(
-            f"Get-ChildItem -LiteralPath {ps_quote(path)} -Force | Remove-Item -Recurse -Force -ErrorAction Continue")
+        qp = ps_quote(path)
+        script = (
+            f"$root = Get-Item -LiteralPath {qp} -Force; "
+            "if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to clean reparse point' }; "
+            f"Get-ChildItem -LiteralPath {qp} -Force | ForEach-Object {{ "
+            "  if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { "
+            "    if ($_.PSIsContainer) { [IO.Directory]::Delete($_.FullName) } else { [IO.File]::Delete($_.FullName) } "
+            "  } else { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop } "
+            "}"
+        )
+        code, text = self.run_elevated(script)
         if code != 0:
             raise RuntimeError(text)
 
-    def _elevated_delete_older(self, path: Path, days: int) -> None:
-        self.run_elevated(
-            f"Get-ChildItem -LiteralPath {ps_quote(path)} -File -Recurse | "
-            f"Where-Object LastWriteTime -lt (Get-Date).AddDays(-{int(days)}) | Remove-Item -Force -ErrorAction SilentlyContinue")
+    def _elevated_delete_older(self, path: Path, days: int, keep: set[Path]) -> tuple[int, int]:
+        qp = ps_quote(path)
+        keep_arr = "@(" + ",".join(ps_quote(str(k.resolve()).lower()) for k in keep) + ")"
+        script = (
+            f"$root = Get-Item -LiteralPath {qp} -Force; "
+            "if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to clean reparse point' }; "
+            f"$keep = [Collections.Generic.HashSet[string]]::new([string[]]{keep_arr}); "
+            f"$cut = (Get-Date).AddDays(-{int(days)}); $n = 0; $b = [int64]0; "
+            f"Get-ChildItem -LiteralPath {qp} -File -Recurse -Force | ForEach-Object {{ "
+            "  if (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $keep.Contains($_.FullName.ToLower())) { return }; "
+            "  if ($_.LastWriteTime -lt $cut) { "
+            "    $sz = $_.Length; Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop; $n++; $b += $sz "
+            "  } "
+            "}; Write-Output \"DELETED:$n:$b\""
+        )
+        code, text = self.run_elevated(script)
+        if code != 0:
+            raise RuntimeError(text)
+        m = re.search(r"DELETED:(\d+):(\d+)", text)
+        return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 # ==============================================================================
@@ -640,10 +695,18 @@ class LinuxPlatform(BasePlatform):
         return stream_process([str(root / "config.sh"), "remove", "--token", token], root, log, token, env=env)
 
     def _elevated_clean(self, path: Path) -> None:
-        self._elevate_or_raise(f"find {shlex.quote(str(path))} -mindepth 1 -delete")
+        qp = shlex.quote(str(path))
+        self._elevate_or_raise(f"[ ! -L {qp} ] && find {qp} -mindepth 1 -delete")
 
-    def _elevated_delete_older(self, path: Path, days: int) -> None:
-        self.run_elevated(f"find {shlex.quote(str(path))} -type f -mtime +{int(days)} -delete")
+    def _elevated_delete_older(self, path: Path, days: int, keep: set[Path]) -> tuple[int, int]:
+        qp = shlex.quote(str(path))
+        excludes = " ".join(f"! -path {shlex.quote(str(k.resolve()))}" for k in keep)
+        mins = max(1, int(days)) * 1440
+        out = self._elevate_or_raise(
+            f"[ ! -L {qp} ] && find {qp} -type f -mmin +{mins} {excludes} -printf '%s\\n' -delete"
+        )
+        sizes = [int(l) for l in out.splitlines() if l.strip().isdigit()]
+        return len(sizes), sum(sizes)
 
 
 PLATFORM: BasePlatform = WindowsPlatform() if IS_WIN else LinuxPlatform()

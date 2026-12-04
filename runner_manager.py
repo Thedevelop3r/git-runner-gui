@@ -1088,16 +1088,26 @@ class App(tk.Tk):
         env_path = r.root / ".env"
 
         def do():
+            from rm_platform import is_reparse_or_symlink
+            if is_reparse_or_symlink(env_path):
+                raise RuntimeError(f"Refusing to write symlink: {env_path}")
             try:
                 env_path.write_bytes(content)
             except PermissionError:
                 b64 = base64.b64encode(content).decode()
                 if IS_WIN:
                     from rm_platform import ps_quote
-                    script = f"[IO.File]::WriteAllBytes({ps_quote(env_path)}, [Convert]::FromBase64String('{b64}'))"
+                    qp = ps_quote(env_path)
+                    script = (
+                        f"if ((Test-Path -LiteralPath {qp}) -and "
+                        f"((Get-Item -LiteralPath {qp} -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) "
+                        "{ throw 'Refusing to write reparse point' }; "
+                        f"[IO.File]::WriteAllBytes({qp}, [Convert]::FromBase64String('{b64}'))"
+                    )
                 else:
                     import shlex
-                    script = f"echo {b64} | base64 -d > {shlex.quote(str(env_path))}"
+                    qp = shlex.quote(str(env_path))
+                    script = f"[ ! -L {qp} ] && printf '%s' {b64} | base64 -d > {qp}"
                 code, text = PLATFORM.run_elevated(script)
                 if code != 0:
                     raise RuntimeError(text)
