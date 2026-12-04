@@ -28,6 +28,17 @@ def ps_quote(s) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 
 
+def _extract_exe_path(pathname: str) -> str:
+    raw = (pathname or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith('"'):
+        end = raw.find('"', 1)
+        return raw[1:end] if end > 1 else raw.strip('"')
+    m = re.match(r"^(.+?\.exe)(?:\s|$)", raw, re.I)
+    return m.group(1) if m else raw.split()[0]
+
+
 def is_reparse_or_symlink(p: Path) -> bool:
     try:
         if p.is_symlink():
@@ -86,6 +97,10 @@ class BasePlatform:
 
     def service_action(self, svc: str, action: str, root: Path) -> None:
         raise NotImplementedError
+
+    def service_actions_batch(self, svcs: list[str], action: str) -> None:
+        for svc in svcs:
+            self.service_action(svc, action, Path())
 
     def startup_modes(self) -> list[tuple[str, str]]:
         raise NotImplementedError
@@ -300,7 +315,7 @@ $p = @(Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe' OR Name
 
         services = []
         for s in as_list(data.get("services")):
-            path = (s.get("PathName") or "").strip().strip('"')
+            path = _extract_exe_path(s.get("PathName") or "")
             services.append({
                 "name": s.get("Name", ""),
                 "state": s.get("State", ""),
@@ -316,13 +331,21 @@ $p = @(Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe' OR Name
             (listeners if p.get("Name") == "Runner.Listener.exe" else workers).append(item)
         return {"services": services, "listeners": listeners, "workers": workers}
 
-    def service_action(self, svc: str, action: str, root: Path) -> None:
-        cmd = {
+    def _service_ps_cmd(self, svc: str, action: str) -> str:
+        return {
             "start": f"Start-Service -Name {ps_quote(svc)} -ErrorAction Stop",
             "stop": f"Stop-Service -Name {ps_quote(svc)} -Force -ErrorAction Stop",
             "restart": f"Restart-Service -Name {ps_quote(svc)} -Force -ErrorAction Stop",
         }[action]
-        self._try_then_elevate(cmd)
+
+    def service_action(self, svc: str, action: str, root: Path) -> None:
+        self._try_then_elevate(self._service_ps_cmd(svc, action))
+
+    def service_actions_batch(self, svcs: list[str], action: str) -> None:
+        if not svcs:
+            return
+        script = "; ".join(self._service_ps_cmd(svc, action) for svc in svcs)
+        self._try_then_elevate(script)
 
     def startup_modes(self) -> list[tuple[str, str]]:
         return [("Automatic (start at boot)", "Automatic"), ("Manual", "Manual"), ("Disabled", "Disabled")]
@@ -460,7 +483,8 @@ class LinuxPlatform(BasePlatform):
     elevation_hint = "not root — service actions will ask for your password (pkexec)"
 
     def __init__(self):
-        self._cpu_prev: dict[int, tuple[float, int]] = {}
+        self._cpu_prev_ts: float = 0.0
+        self._cpu_prev_ticks: dict[int, int] = {}
         self._tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
         self._page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
@@ -512,8 +536,9 @@ class LinuxPlatform(BasePlatform):
                 comm = raw[raw.find("(") + 1: raw.rfind(")")]
                 fields = raw[raw.rfind(")") + 2:].split()
                 res[int(d)] = {
-                    "comm": comm, "ppid": int(fields[1]),
-                    "ticks": int(fields[11]) + int(fields[12]), "rss": int(fields[21]) * self._page,
+                    "comm": comm, "state": fields[0], "ppid": int(fields[1]),
+                    "ticks": int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14]),
+                    "rss": int(fields[21]) * self._page,
                 }
             except (OSError, IndexError, ValueError):
                 pass
@@ -539,14 +564,20 @@ class LinuxPlatform(BasePlatform):
         return cmd0
 
     def system_info(self) -> dict:
+        procs = self._procs()
         listeners, workers = [], []
-        for pid, p in self._procs().items():
+        for pid, p in procs.items():
             if p["comm"] in ("Runner.Listener", "Runner.Worker"):
                 exe = self._exe_path(pid)
                 root = str(Path(exe).parent.parent) if exe.startswith("/") and "/bin/" in exe else None
                 item = {"pid": pid, "ppid": p["ppid"], "root": root}
                 (listeners if p["comm"] == "Runner.Listener" else workers).append(item)
-        return {"services": self._services(), "listeners": listeners, "workers": workers}
+        return {
+            "services": self._services(),
+            "listeners": listeners,
+            "workers": workers,
+            "ppids": {pid: p["ppid"] for pid, p in procs.items()},
+        }
 
     def _services(self) -> list[dict]:
         if not shutil.which("systemctl"):
@@ -567,21 +598,27 @@ class LinuxPlatform(BasePlatform):
             kv = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
             if not kv.get("Id"):
                 continue
-            m = re.search(r"path=([^ ;]+)", kv.get("ExecStart", ""))
+            m = re.search(r"path=([^;]+)", kv.get("ExecStart", ""))
+            exec_path = m.group(1).strip() if m else ""
             state = {"active": "Running", "inactive": "Stopped", "failed": "Failed",
                      "activating": "Starting", "deactivating": "Stopping"}.get(kv.get("ActiveState", ""), kv.get("ActiveState", ""))
             startup = {"enabled": "Automatic", "disabled": "Manual", "masked": "Disabled"}.get(
                 kv.get("UnitFileState", ""), kv.get("UnitFileState", ""))
             pid = int(kv.get("MainPID") or 0) or None
             out.append({"name": re.sub(r"\.service$", "", kv["Id"]), "state": state, "startup": startup,
-                        "root": str(Path(m.group(1)).parent) if m else None, "pid": pid})
+                        "root": str(Path(exec_path).parent) if exec_path else None, "pid": pid})
         return out
 
     def service_action(self, svc: str, action: str, root: Path) -> None:
+        self.service_actions_batch([svc], action)
+
+    def service_actions_batch(self, svcs: list[str], action: str) -> None:
         if action not in ("start", "stop", "restart"):
             raise ValueError(f"Unsupported service action: {action!r}")
-        unit = svc if svc.endswith(".service") else svc + ".service"
-        self._elevate_or_raise(f"systemctl {action} -- {shlex.quote(unit)}")
+        if not svcs:
+            return
+        units = " ".join(shlex.quote(s if s.endswith(".service") else s + ".service") for s in svcs)
+        self._elevate_or_raise(f"systemctl {action} -- {units}")
 
     def startup_modes(self) -> list[tuple[str, str]]:
         return [("Start at boot (enable)", "Automatic"), ("Don't start at boot (disable)", "Manual")]
@@ -613,9 +650,35 @@ class LinuxPlatform(BasePlatform):
                 return p
         # No usable terminal: run in the background, output to _diag/interactive-run.out
         (root / "_diag").mkdir(exist_ok=True)
-        log = open(root / "_diag" / "interactive-run.out", "ab")
-        return subprocess.Popen([script], cwd=str(root), start_new_session=True, stdout=log,
-                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        with open(root / "_diag" / "interactive-run.out", "ab") as log:
+            return subprocess.Popen([script], cwd=str(root), start_new_session=True, stdout=log,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
+    def _descendants(self, roots: list[int]) -> list[int]:
+        procs = self._procs()
+        children: dict[int, list[int]] = {}
+        for pid, p in procs.items():
+            children.setdefault(p["ppid"], []).append(pid)
+        stack, seen = list(roots), []
+        visited = set()
+        while stack:
+            p = stack.pop()
+            if p in visited or p not in procs:
+                continue
+            visited.add(p)
+            seen.append(p)
+            stack.extend(children.get(p, []))
+        return seen
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                raw = f.read().decode("utf-8", "replace")
+            state = raw[raw.rfind(")") + 2:].split()[0]
+            return state != "Z"
+        except (OSError, IndexError):
+            return False
 
     def stop_interactive(self, pids: list[int]) -> None:
         denied = []
@@ -630,26 +693,34 @@ class LinuxPlatform(BasePlatform):
         alive = [p for p in pids if p not in denied]
         while alive and time.time() < deadline:
             time.sleep(0.3)
-            alive = [p for p in alive if Path(f"/proc/{p}").exists()]
-        for pid in alive:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            alive = [p for p in alive if self._pid_alive(p)]
+        if alive:
+            for pid in reversed(self._descendants(alive)):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
         if denied:
-            self._elevate_or_raise("kill -INT " + " ".join(map(str, denied)))
+            pid_list = " ".join(str(int(p)) for p in denied)
+            self._elevate_or_raise(
+                f"kill -INT {pid_list} 2>/dev/null || true; "
+                f"i=0; while [ $i -lt 25 ]; do "
+                f"alive=''; for p in {pid_list}; do kill -0 $p 2>/dev/null && alive=\"$alive $p\"; done; "
+                f"[ -z \"$alive\" ] && exit 0; sleep 0.3; i=$((i+1)); done; "
+                f"kill -KILL {pid_list} 2>/dev/null || true"
+            )
 
     def process_stats(self, listener_pids: list[int]) -> dict[int, tuple[float, int, int]]:
         if not listener_pids:
             return {}
         procs = self._procs()
         now = time.monotonic()
+        dt = (now - self._cpu_prev_ts) if self._cpu_prev_ts > 0 else 0.0
         children: dict[int, list[int]] = {}
         for pid, p in procs.items():
             children.setdefault(p["ppid"], []).append(pid)
         ncpu = os.cpu_count() or 1
         res = {}
-        new_prev = {}
         for lp in listener_pids:
             stack, seen = [lp], set()
             while stack:
@@ -658,15 +729,18 @@ class LinuxPlatform(BasePlatform):
                     continue
                 seen.add(p)
                 stack.extend(children.get(p, []))
-            ticks = sum(procs[p]["ticks"] for p in seen)
             mem = sum(procs[p]["rss"] for p in seen)
-            prev = self._cpu_prev.get(lp)
             cpu = 0.0
-            if prev and now > prev[0]:
-                cpu = max(0.0, (ticks - prev[1]) / self._tck / (now - prev[0]) / ncpu * 100)
-            new_prev[lp] = (now, ticks)
+            if dt > 0:
+                delta_ticks = 0
+                for p in seen:
+                    cur = procs[p]["ticks"]
+                    prev = self._cpu_prev_ticks.get(p)
+                    delta_ticks += max(0, cur - prev) if prev is not None else cur
+                cpu = max(0.0, delta_ticks / self._tck / dt / ncpu * 100)
             res[lp] = (min(cpu, 100.0), mem, len(seen))
-        self._cpu_prev = new_prev
+        self._cpu_prev_ts = now
+        self._cpu_prev_ticks = {pid: p["ticks"] for pid, p in procs.items()}
         return res
 
     def configure(self, root: Path, args: list[str], service: bool, log, secret: str) -> int:

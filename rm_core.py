@@ -423,6 +423,20 @@ def discover(cfg: dict) -> list[RunnerInfo]:
     services = info_sys.get("services", [])
     listeners = info_sys.get("listeners", [])
     workers = info_sys.get("workers", [])
+    ppids = info_sys.get("ppids", {})
+
+    def is_descendant(pid: int, ancestor_pid: int) -> bool:
+        cur, hops = pid, 0
+        while cur and hops < 16:
+            if cur == ancestor_pid:
+                return True
+            nxt = ppids.get(cur)
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+            hops += 1
+        return False
+
     svc_by_root: dict[str, dict] = {}
     svc_by_name: dict[str, dict] = {}
     for s in services:
@@ -455,7 +469,7 @@ def discover(cfg: dict) -> list[RunnerInfo]:
         for lp in listeners:
             if lp.get("root") and _norm(Path(lp["root"])) == key:
                 info.listener_pid = lp["pid"]
-            elif svc and svc.get("pid") and lp.get("ppid") == svc["pid"]:
+            elif svc and svc.get("pid") and (lp.get("ppid") == svc["pid"] or is_descendant(lp["pid"], svc["pid"])):
                 info.listener_pid = lp["pid"]
         if info.listener_pid:
             info.worker_pids = [w["pid"] for w in workers if w.get("ppid") == info.listener_pid]

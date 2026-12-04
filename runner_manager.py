@@ -743,6 +743,9 @@ class App(tk.Tk):
         if self.first_refresh:
             self.first_refresh = False
             self.load_history()
+        for k, proc in list(self.managed.items()):
+            if proc.poll() is not None:
+                self.managed.pop(k, None)
 
     def _notify_transitions(self, res: list[RunnerInfo]):
         for r in res:
@@ -896,7 +899,17 @@ class App(tk.Tk):
 
         def do():
             errors = []
-            for r in targets:
+            svc_targets = [r for r in targets if r.service]
+            int_targets = [r for r in targets if not r.service]
+            if svc_targets:
+                try:
+                    PLATFORM.service_actions_batch([r.service for r in svc_targets if r.service], action)
+                    for r in svc_targets:
+                        self.log_from_thread(f"{action} '{r.name}': done", "hdr")
+                except Exception as e:
+                    errors.append(f"Services: {e}")
+                    self.log_from_thread(f"{action} services failed: {e}", "err")
+            for r in int_targets:
                 try:
                     self._do_action(r, action)
                     self.log_from_thread(f"{action} '{r.name}': done", "hdr")
