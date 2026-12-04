@@ -1,0 +1,620 @@
+"""OS-specific operations. `PLATFORM` is the backend for the current OS.
+
+Windows: runners run as Windows services (actions.runner.*) or via run.cmd;
+         elevation via UAC; process stats via performance counters.
+Linux:   runners run as systemd units (installed with svc.sh) or via run.sh;
+         elevation via pkexec; process stats via /proc.
+"""
+from __future__ import annotations
+
+import base64
+import getpass
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+IS_WIN = os.name == "nt"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+
+def ps_quote(s) -> str:
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def stream_process(cmd: list[str], cwd: Path, log, secret: str = "", env: dict | None = None) -> int:
+    """Run a command, streaming its output lines to log(); returns the exit code."""
+    p = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, env=env)
+    for raw in p.stdout:
+        line = raw.decode("utf-8", "replace").rstrip()
+        if line:
+            log(line.replace(secret, "***") if secret else line)
+    return p.wait()
+
+
+class BasePlatform:
+    label = ""
+    config_script = ""
+    run_script = ""
+    elevation_hint = ""
+
+    # -- generic -------------------------------------------------------------
+    def is_admin(self) -> bool:
+        raise NotImplementedError
+
+    def default_search_paths(self) -> list[str]:
+        raise NotImplementedError
+
+    def open_path(self, p) -> None:
+        raise NotImplementedError
+
+    def open_url(self, url: str) -> None:
+        import webbrowser
+        webbrowser.open(url)
+
+    def notify(self, title: str, message: str) -> None:
+        pass
+
+    def run_elevated(self, script: str, timeout: int = 900) -> tuple[int, str]:
+        raise NotImplementedError
+
+    # -- runners -------------------------------------------------------------
+    def system_info(self) -> dict:
+        """{'services': [{name,state,startup,root,pid}], 'listeners': [{pid,ppid,root}], 'workers': [{pid,ppid}]}"""
+        raise NotImplementedError
+
+    def service_action(self, svc: str, action: str, root: Path) -> None:
+        raise NotImplementedError
+
+    def startup_modes(self) -> list[tuple[str, str]]:
+        raise NotImplementedError
+
+    def set_startup(self, svc: str, mode: str) -> None:
+        raise NotImplementedError
+
+    def start_interactive(self, root: Path):
+        raise NotImplementedError
+
+    def stop_interactive(self, pids: list[int]) -> None:
+        raise NotImplementedError
+
+    def process_stats(self, listener_pids: list[int]) -> dict[int, tuple[float, int, int]]:
+        """listener pid -> (cpu % of whole machine, memory bytes, process count) for its process tree."""
+        return {}
+
+    def runner_version(self, exe: Path) -> str:
+        try:
+            r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20,
+                               creationflags=NO_WINDOW)
+            m = re.search(r"\d+\.\d+\.\d+", r.stdout)
+            return m.group(0) if m else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def configure(self, root: Path, args: list[str], service: bool, log, secret: str) -> int:
+        raise NotImplementedError
+
+    def unconfigure(self, root: Path, token: str, service: bool, log) -> int:
+        raise NotImplementedError
+
+    def clean_dir_contents(self, path: Path) -> None:
+        """Delete everything inside path (keep path itself); elevate if needed."""
+        errors = []
+        for child in list(path.iterdir()):
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            except OSError as e:
+                errors.append(e)
+        if errors:
+            self._elevated_clean(path)
+
+    def delete_files_older(self, path: Path, days: int, keep: set[Path]) -> tuple[int, int]:
+        cutoff = time.time() - days * 86400
+        n = freed = 0
+        denied = False
+        for p in path.rglob("*"):
+            try:
+                if p.is_file() and p not in keep and p.stat().st_mtime < cutoff:
+                    size = p.stat().st_size
+                    p.unlink()
+                    n += 1
+                    freed += size
+            except PermissionError:
+                denied = True
+            except OSError:
+                pass
+        if denied:
+            self._elevated_delete_older(path, days)
+        return n, freed
+
+    def _elevated_clean(self, path: Path) -> None:
+        raise NotImplementedError
+
+    def _elevated_delete_older(self, path: Path, days: int) -> None:
+        raise NotImplementedError
+
+
+# ==============================================================================
+# Windows
+# ==============================================================================
+class WindowsPlatform(BasePlatform):
+    label = "Windows"
+    config_script = "config.cmd"
+    run_script = "run.cmd"
+    elevation_hint = "not elevated — service actions will prompt UAC"
+
+    def is_admin(self) -> bool:
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    def default_search_paths(self) -> list[str]:
+        return ["C:\\", "C:\\actions-runners", str(Path.home())]
+
+    def open_path(self, p) -> None:
+        os.startfile(str(p))
+
+    def run_ps(self, script: str, timeout: int = 60) -> tuple[int, str, str]:
+        script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, creationflags=NO_WINDOW,
+            )
+            return r.returncode, r.stdout, r.stderr
+        except subprocess.TimeoutExpired:
+            return 1, "", "PowerShell command timed out"
+        except OSError as e:
+            return 1, "", str(e)
+
+    def run_elevated(self, script: str, timeout: int = 900) -> tuple[int, str]:
+        if self.is_admin():
+            code, out, err = self.run_ps(script, timeout)
+            return code, (out + err).strip()
+        fd, outfile = tempfile.mkstemp(prefix="runnermgr_", suffix=".log")
+        os.close(fd)
+        of = ps_quote(outfile)
+        wrapped = (
+            "$ErrorActionPreference='Continue'; $global:LASTEXITCODE=0; "
+            f"try {{ & {{ {script} }} *>&1 | Out-File -FilePath {of} -Encoding utf8; exit $LASTEXITCODE }} "
+            f"catch {{ ($_ | Out-String) | Out-File -Append -FilePath {of} -Encoding utf8; exit 1 }}"
+        )
+        enc = base64.b64encode(wrapped.encode("utf-16-le")).decode()
+        launcher = (
+            "$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru "
+            f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{enc}'; exit $p.ExitCode"
+        )
+        code, out, err = self.run_ps(launcher, timeout)
+        try:
+            text = Path(outfile).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            text = ""
+        finally:
+            try:
+                os.remove(outfile)
+            except OSError:
+                pass
+        if code != 0 and not text.strip():
+            text = (err or out).strip() or "Elevated command failed (UAC prompt cancelled?)"
+        return code, text.strip()
+
+    def _try_then_elevate(self, script: str) -> None:
+        code, out, err = self.run_ps(script)
+        if code == 0:
+            return
+        if self.is_admin():
+            raise RuntimeError(err.strip() or out.strip())
+        code, text = self.run_elevated(script)
+        if code != 0:
+            raise RuntimeError(text)
+
+    def notify(self, title: str, message: str) -> None:
+        def x(s):
+            return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    .replace("'", "&apos;").replace('"', "&quot;"))
+        xml = (f"<toast><visual><binding template='ToastGeneric'><text>{x(title)}</text>"
+               f"<text>{x(message)}</text></binding></visual></toast>")
+        script = (
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null;"
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null;"
+            f"$d = New-Object Windows.Data.Xml.Dom.XmlDocument; $d.LoadXml({ps_quote(xml)});"
+            "$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show("
+            "[Windows.UI.Notifications.ToastNotification]::new($d))"
+        )
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                         creationflags=NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    DISCOVERY_PS = r"""
+$s = @(Get-CimInstance Win32_Service -Filter "Name LIKE 'actions.runner.%'" |
+       Select-Object Name,State,StartMode,PathName,ProcessId)
+$p = @(Get-CimInstance Win32_Process -Filter "Name='Runner.Listener.exe' OR Name='Runner.Worker.exe'" |
+       Select-Object ProcessId,ParentProcessId,Name,ExecutablePath)
+[pscustomobject]@{ services = $s; procs = $p } | ConvertTo-Json -Depth 4 -Compress
+"""
+
+    def system_info(self) -> dict:
+        code, out, _ = self.run_ps(self.DISCOVERY_PS)
+        try:
+            data = json.loads(out.strip() or "{}")
+        except ValueError:
+            data = {}
+
+        def as_list(v):
+            return [] if v is None else (v if isinstance(v, list) else [v])
+
+        services = []
+        for s in as_list(data.get("services")):
+            path = (s.get("PathName") or "").strip().strip('"')
+            services.append({
+                "name": s.get("Name", ""),
+                "state": s.get("State", ""),
+                "startup": {"Auto": "Automatic"}.get(s.get("StartMode", ""), s.get("StartMode", "")),
+                "root": str(Path(path).parent.parent) if path else None,
+                "pid": s.get("ProcessId") or None,
+            })
+        listeners, workers = [], []
+        for p in as_list(data.get("procs")):
+            exe = p.get("ExecutablePath") or ""
+            item = {"pid": p["ProcessId"], "ppid": p.get("ParentProcessId"),
+                    "root": str(Path(exe).parent.parent) if exe else None}
+            (listeners if p.get("Name") == "Runner.Listener.exe" else workers).append(item)
+        return {"services": services, "listeners": listeners, "workers": workers}
+
+    def service_action(self, svc: str, action: str, root: Path) -> None:
+        cmd = {
+            "start": f"Start-Service -Name {ps_quote(svc)} -ErrorAction Stop",
+            "stop": f"Stop-Service -Name {ps_quote(svc)} -Force -ErrorAction Stop",
+            "restart": f"Restart-Service -Name {ps_quote(svc)} -Force -ErrorAction Stop",
+        }[action]
+        self._try_then_elevate(cmd)
+
+    def startup_modes(self) -> list[tuple[str, str]]:
+        return [("Automatic (start at boot)", "Automatic"), ("Manual", "Manual"), ("Disabled", "Disabled")]
+
+    def set_startup(self, svc: str, mode: str) -> None:
+        self._try_then_elevate(f"Set-Service -Name {ps_quote(svc)} -StartupType {mode} -ErrorAction Stop")
+
+    def start_interactive(self, root: Path):
+        # Own console window so the runner survives if this app is closed.
+        return subprocess.Popen(["cmd", "/c", str(root / "run.cmd")], cwd=str(root), creationflags=NEW_CONSOLE)
+
+    def stop_interactive(self, pids: list[int]) -> None:
+        for pid in pids:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
+
+    def process_stats(self, listener_pids: list[int]) -> dict[int, tuple[float, int, int]]:
+        if not listener_pids:
+            return {}
+        code, out, _ = self.run_ps(
+            "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | "
+            "Select-Object IDProcess,CreatingProcessID,PercentProcessorTime,WorkingSetPrivate | "
+            "ConvertTo-Json -Compress", timeout=30)
+        try:
+            rows = json.loads(out or "[]")
+        except ValueError:
+            return {}
+        if isinstance(rows, dict):
+            rows = [rows]
+        by_pid, children = {}, {}
+        for r in rows:
+            pid = r.get("IDProcess")
+            if not pid:
+                continue
+            by_pid[pid] = r
+            children.setdefault(r.get("CreatingProcessID"), []).append(pid)
+        ncpu = os.cpu_count() or 1
+        res = {}
+        for lp in listener_pids:
+            stack, seen = [lp], set()
+            while stack:
+                p = stack.pop()
+                if p in seen or p not in by_pid:
+                    continue
+                seen.add(p)
+                stack.extend(children.get(p, []))
+            cpu = sum(by_pid[p].get("PercentProcessorTime") or 0 for p in seen) / ncpu
+            mem = sum(by_pid[p].get("WorkingSetPrivate") or 0 for p in seen)
+            res[lp] = (min(cpu, 100.0), mem, len(seen))
+        return res
+
+    def configure(self, root: Path, args: list[str], service: bool, log, secret: str) -> int:
+        if service:
+            args = args + ["--runasservice"]
+        log("> config.cmd " + " ".join("***" if a == secret else a for a in args))
+        if service and not self.is_admin():
+            log("Requesting elevation (UAC) to install the service...")
+            script = (f"Set-Location {ps_quote(root)}; & {ps_quote(root / 'config.cmd')} "
+                      + " ".join(map(ps_quote, args)))
+            code, text = self.run_elevated(script)
+            for line in text.splitlines():
+                log(line.replace(secret, "***"))
+            return code
+        return stream_process([str(root / "config.cmd"), *args], root, log, secret)
+
+    def unconfigure(self, root: Path, token: str, service: bool, log) -> int:
+        args = ["remove", "--token", token]
+        log("> config.cmd remove --token ***")
+        if service and not self.is_admin():
+            log("Requesting elevation (UAC) to remove the service...")
+            code, text = self.run_elevated(f"Set-Location {ps_quote(root)}; & {ps_quote(root / 'config.cmd')} "
+                                           + " ".join(map(ps_quote, args)))
+            for line in text.splitlines():
+                log(line.replace(token, "***"))
+            return code
+        return stream_process([str(root / "config.cmd"), *args], root, log, token)
+
+    def _elevated_clean(self, path: Path) -> None:
+        code, text = self.run_elevated(
+            f"Get-ChildItem -LiteralPath {ps_quote(path)} -Force | Remove-Item -Recurse -Force -ErrorAction Continue")
+        if code != 0:
+            raise RuntimeError(text)
+
+    def _elevated_delete_older(self, path: Path, days: int) -> None:
+        self.run_elevated(
+            f"Get-ChildItem -LiteralPath {ps_quote(path)} -File -Recurse | "
+            f"Where-Object LastWriteTime -lt (Get-Date).AddDays(-{int(days)}) | Remove-Item -Force -ErrorAction SilentlyContinue")
+
+
+# ==============================================================================
+# Linux
+# ==============================================================================
+class LinuxPlatform(BasePlatform):
+    label = "Linux"
+    config_script = "config.sh"
+    run_script = "run.sh"
+    elevation_hint = "not root — service actions will ask for your password (pkexec)"
+
+    def __init__(self):
+        self._cpu_prev: dict[int, tuple[float, int]] = {}
+        self._tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        self._page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+
+    def is_admin(self) -> bool:
+        return hasattr(os, "geteuid") and os.geteuid() == 0
+
+    def default_search_paths(self) -> list[str]:
+        return ["~", "~/runners", "/opt", "/srv", "/home/*"]
+
+    def open_path(self, p) -> None:
+        subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def notify(self, title: str, message: str) -> None:
+        if shutil.which("notify-send"):
+            subprocess.Popen(["notify-send", "-a", "GitHub Runner Manager", "-i", "github-runner-manager",
+                              title, message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def run_elevated(self, script: str, timeout: int = 900) -> tuple[int, str]:
+        if self.is_admin():
+            cmd = ["sh", "-c", script]
+        elif shutil.which("pkexec"):
+            cmd = ["pkexec", "sh", "-c", script]
+        else:
+            return 1, "Root privileges needed and pkexec is not installed. Run this app with sudo, or install policykit-1."
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 1, "Timed out"
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode in (126, 127) and cmd[0] == "pkexec" and not out:
+            out = "Authentication was cancelled or not authorized."
+        return r.returncode, out
+
+    def _elevate_or_raise(self, script: str) -> str:
+        code, text = self.run_elevated(script)
+        if code != 0:
+            raise RuntimeError(text or f"exit code {code}")
+        return text
+
+    # -- /proc helpers -------------------------------------------------------
+    def _procs(self) -> dict[int, dict]:
+        res = {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    raw = f.read().decode("utf-8", "replace")
+                comm = raw[raw.find("(") + 1: raw.rfind(")")]
+                fields = raw[raw.rfind(")") + 2:].split()
+                res[int(d)] = {
+                    "comm": comm, "ppid": int(fields[1]),
+                    "ticks": int(fields[11]) + int(fields[12]), "rss": int(fields[21]) * self._page,
+                }
+            except (OSError, IndexError, ValueError):
+                pass
+        return res
+
+    @staticmethod
+    def _exe_path(pid: int) -> str:
+        """Absolute executable path: /proc/pid/exe if readable, else argv[0] resolved against the cwd."""
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            pass
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd0 = f.read().split(b"\0")[0].decode("utf-8", "replace")
+        except OSError:
+            return ""
+        if cmd0 and not cmd0.startswith("/"):
+            try:
+                cmd0 = os.path.normpath(os.path.join(os.readlink(f"/proc/{pid}/cwd"), cmd0))
+            except OSError:
+                return ""
+        return cmd0
+
+    def system_info(self) -> dict:
+        listeners, workers = [], []
+        for pid, p in self._procs().items():
+            if p["comm"] in ("Runner.Listener", "Runner.Worker"):
+                exe = self._exe_path(pid)
+                root = str(Path(exe).parent.parent) if exe.startswith("/") and "/bin/" in exe else None
+                item = {"pid": pid, "ppid": p["ppid"], "root": root}
+                (listeners if p["comm"] == "Runner.Listener" else workers).append(item)
+        return {"services": self._services(), "listeners": listeners, "workers": workers}
+
+    def _services(self) -> list[dict]:
+        if not shutil.which("systemctl"):
+            return []
+        try:
+            r = subprocess.run(["systemctl", "list-unit-files", "--no-legend", "--plain", "actions.runner.*"],
+                               capture_output=True, text=True, timeout=15)
+            names = [l.split()[0] for l in r.stdout.splitlines() if l.strip()]
+            if not names:
+                return []
+            r = subprocess.run(["systemctl", "show", "-p", "Id", "-p", "ActiveState", "-p", "UnitFileState",
+                                "-p", "MainPID", "-p", "ExecStart", *names],
+                               capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        out = []
+        for block in r.stdout.strip().split("\n\n"):
+            kv = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+            if not kv.get("Id"):
+                continue
+            m = re.search(r"path=([^ ;]+)", kv.get("ExecStart", ""))
+            state = {"active": "Running", "inactive": "Stopped", "failed": "Failed",
+                     "activating": "Starting", "deactivating": "Stopping"}.get(kv.get("ActiveState", ""), kv.get("ActiveState", ""))
+            startup = {"enabled": "Automatic", "disabled": "Manual", "masked": "Disabled"}.get(
+                kv.get("UnitFileState", ""), kv.get("UnitFileState", ""))
+            pid = int(kv.get("MainPID") or 0) or None
+            out.append({"name": re.sub(r"\.service$", "", kv["Id"]), "state": state, "startup": startup,
+                        "root": str(Path(m.group(1)).parent) if m else None, "pid": pid})
+        return out
+
+    def service_action(self, svc: str, action: str, root: Path) -> None:
+        unit = svc if svc.endswith(".service") else svc + ".service"
+        self._elevate_or_raise(f"systemctl {action} {shlex.quote(unit)}")
+
+    def startup_modes(self) -> list[tuple[str, str]]:
+        return [("Start at boot (enable)", "Automatic"), ("Don't start at boot (disable)", "Manual")]
+
+    def set_startup(self, svc: str, mode: str) -> None:
+        unit = shlex.quote(svc if svc.endswith(".service") else svc + ".service")
+        self._elevate_or_raise(f"systemctl {'enable' if mode == 'Automatic' else 'disable'} {unit}")
+
+    TERMINALS = [
+        ("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("konsole", ["-e"]),
+        ("xfce4-terminal", ["-x"]), ("mate-terminal", ["-x"]), ("tilix", ["-e"]),
+        ("kitty", []), ("alacritty", ["-e"]), ("xterm", ["-e"]),
+    ]
+
+    def start_interactive(self, root: Path):
+        script = str(root / "run.sh")
+        has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        for term, flag in self.TERMINALS if has_display else []:
+            if shutil.which(term):
+                p = subprocess.Popen([term, *flag, script], cwd=str(root), start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    if p.wait(timeout=1.5) != 0:  # terminal failed to open -> try the next option
+                        continue
+                except subprocess.TimeoutExpired:
+                    pass
+                return p
+        # No usable terminal: run in the background, output to _diag/interactive-run.out
+        (root / "_diag").mkdir(exist_ok=True)
+        log = open(root / "_diag" / "interactive-run.out", "ab")
+        return subprocess.Popen([script], cwd=str(root), start_new_session=True, stdout=log,
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
+    def stop_interactive(self, pids: list[int]) -> None:
+        denied = []
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGINT)  # graceful runner shutdown
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                denied.append(pid)
+        deadline = time.time() + 8
+        alive = [p for p in pids if p not in denied]
+        while alive and time.time() < deadline:
+            time.sleep(0.3)
+            alive = [p for p in alive if Path(f"/proc/{p}").exists()]
+        for pid in alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if denied:
+            self._elevate_or_raise("kill -INT " + " ".join(map(str, denied)))
+
+    def process_stats(self, listener_pids: list[int]) -> dict[int, tuple[float, int, int]]:
+        if not listener_pids:
+            return {}
+        procs = self._procs()
+        now = time.monotonic()
+        children: dict[int, list[int]] = {}
+        for pid, p in procs.items():
+            children.setdefault(p["ppid"], []).append(pid)
+        ncpu = os.cpu_count() or 1
+        res = {}
+        new_prev = {}
+        for lp in listener_pids:
+            stack, seen = [lp], set()
+            while stack:
+                p = stack.pop()
+                if p in seen or p not in procs:
+                    continue
+                seen.add(p)
+                stack.extend(children.get(p, []))
+            ticks = sum(procs[p]["ticks"] for p in seen)
+            mem = sum(procs[p]["rss"] for p in seen)
+            prev = self._cpu_prev.get(lp)
+            cpu = 0.0
+            if prev and now > prev[0]:
+                cpu = max(0.0, (ticks - prev[1]) / self._tck / (now - prev[0]) / ncpu * 100)
+            new_prev[lp] = (now, ticks)
+            res[lp] = (min(cpu, 100.0), mem, len(seen))
+        self._cpu_prev = new_prev
+        return res
+
+    def configure(self, root: Path, args: list[str], service: bool, log, secret: str) -> int:
+        if self.is_admin():
+            log("Note: config.sh refuses to run as root; allowing it via RUNNER_ALLOW_RUNASROOT=1.")
+        env = dict(os.environ, RUNNER_ALLOW_RUNASROOT="1") if self.is_admin() else None
+        log("> ./config.sh " + " ".join("***" if a == secret else a for a in args))
+        code = stream_process([str(root / "config.sh"), *args], root, log, secret, env=env)
+        if code == 0 and service:
+            user = os.environ.get("SUDO_USER") or getpass.getuser()
+            log(f"Installing systemd service (runs as '{user}', asks for your password)...")
+            out = self._elevate_or_raise(f"cd {shlex.quote(str(root))} && ./svc.sh install {shlex.quote(user)} "
+                                         "&& ./svc.sh start")
+            for line in out.splitlines():
+                log(line)
+        return code
+
+    def unconfigure(self, root: Path, token: str, service: bool, log) -> int:
+        if service:
+            log("Stopping and uninstalling systemd service (asks for your password)...")
+            out = self._elevate_or_raise(f"cd {shlex.quote(str(root))} && (./svc.sh stop || true) && ./svc.sh uninstall")
+            for line in out.splitlines():
+                log(line)
+        log("> ./config.sh remove --token ***")
+        env = dict(os.environ, RUNNER_ALLOW_RUNASROOT="1") if self.is_admin() else None
+        return stream_process([str(root / "config.sh"), "remove", "--token", token], root, log, token, env=env)
+
+    def _elevated_clean(self, path: Path) -> None:
+        self._elevate_or_raise(f"find {shlex.quote(str(path))} -mindepth 1 -delete")
+
+    def _elevated_delete_older(self, path: Path, days: int) -> None:
+        self.run_elevated(f"find {shlex.quote(str(path))} -type f -mtime +{int(days)} -delete")
+
+
+PLATFORM: BasePlatform = WindowsPlatform() if IS_WIN else LinuxPlatform()
