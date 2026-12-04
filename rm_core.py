@@ -313,17 +313,40 @@ def _norm(p: Path) -> str:
     return str(p).lower() if IS_WIN else str(p)
 
 
-_version_cache: dict[str, tuple[float, str]] = {}
+_version_cache: dict[str, tuple[tuple[float, float], str]] = {}
+_DEPS_VER_RE = re.compile(r'"Runner\.Listener/(\d+\.\d+\.\d+)"')
+_LOG_VER_RE = re.compile(r"(?:Runner version|Version):\s*(\d+\.\d+\.\d+)")
 
 
 def runner_version(root: Path) -> str:
-    exe = root / "bin" / ("Runner.Listener.exe" if IS_WIN else "Runner.Listener")
-    mt = safe_mtime(exe)
+    """Read runner version statically without executing untrusted binaries."""
+    deps = root / "bin" / "Runner.Listener.deps.json"
+    deps_mt = safe_mtime(deps)
+    logs = sorted((root / "_diag").glob("Runner_*.log"), key=safe_mtime)
+    log_file = logs[-1] if logs else None
+    log_mt = safe_mtime(log_file) if log_file else 0.0
+    sig = (deps_mt, log_mt)
     c = _version_cache.get(str(root))
-    if c and c[0] == mt:
+    if c and c[0] == sig:
         return c[1]
-    v = PLATFORM.runner_version(exe) if mt else ""
-    _version_cache[str(root)] = (mt, v)
+    v = ""
+    if deps_mt:
+        try:
+            m = _DEPS_VER_RE.search(deps.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                v = m.group(1)
+        except OSError:
+            pass
+    if not v and log_file and log_mt:
+        try:
+            with open(log_file, "rb") as f:
+                head = f.read(8192).decode("utf-8", "replace")
+            m = _LOG_VER_RE.search(head)
+            if m:
+                v = m.group(1)
+        except OSError:
+            pass
+    _version_cache[str(root)] = (sig, v)
     return v
 
 

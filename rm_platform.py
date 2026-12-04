@@ -91,12 +91,11 @@ class BasePlatform:
         return {}
 
     def runner_version(self, exe: Path) -> str:
+        deps = exe.parent / "Runner.Listener.deps.json"
         try:
-            r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20,
-                               creationflags=NO_WINDOW)
-            m = re.search(r"\d+\.\d+\.\d+", r.stdout)
-            return m.group(0) if m else ""
-        except (OSError, subprocess.TimeoutExpired):
+            m = re.search(r'"Runner\.Listener/(\d+\.\d+\.\d+)"', deps.read_text(encoding="utf-8", errors="replace"))
+            return m.group(1) if m else ""
+        except OSError:
             return ""
 
     def configure(self, root: Path, args: list[str], service: bool, log, secret: str) -> int:
@@ -388,7 +387,7 @@ class LinuxPlatform(BasePlatform):
         return hasattr(os, "geteuid") and os.geteuid() == 0
 
     def default_search_paths(self) -> list[str]:
-        return ["~", "~/runners", "/opt", "/srv", "/home/*"]
+        return ["~", "~/runners", "/opt", "/srv"]
 
     def open_path(self, p) -> None:
         subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
